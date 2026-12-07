@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "TabFolio",
-  "description": "Find and organize your tabs, protect your groups, review duplicates, and restore saved window layouts.",
-  "version": "3.0.0",
+  "description": "Keep tabs grouped by site or your own groups, find tabs, review duplicates, and restore saved window layouts.",
+  "version": "4.0.0",
   "minimum_chrome_version": "116",
   "permissions": [
     "tabs",

@@ -1,5 +1,11 @@
 # TabFolio 3 implementation plan
 
+> **Historical.** This is the plan TabFolio 3.0.0 was built from, kept for
+> reference. TabFolio 4 replaced section 1: it no longer tracks or protects manual
+> arrangements, and Undo, ownership choices, Move and Rename were removed. See
+> [CHANGELOG.md](CHANGELOG.md) for what changed and [README.md](README.md) for
+> current behavior.
+
 The three approved improvements are implemented together, preserving the existing
 10-minute idle fix and user settings. Chrome 116+ is the supported baseline for
 the native side panel. No build step or runtime dependencies are required.
