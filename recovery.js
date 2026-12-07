@@ -1,8 +1,23 @@
 // Snapshot writes run inside exclusive(), including capture, deletion and import.
 const SNAPSHOT_BUDGET = 6 * 1024 * 1024;
+// Each saved snapshot is read on its own. One that can no longer be read is
+// moved, unchanged, to a separate key: it stays exportable and no longer blocks
+// viewing, capturing, deleting or exporting the others.
 async function readSnapshots() {
   const { snapshots = [] } = await chrome.storage.local.get("snapshots");
-  return snapshots.map(TF.normalizeSnapshot);
+  const valid = [], unreadable = [];
+  for (const raw of Array.isArray(snapshots) ? snapshots : []) {
+    try { valid.push(TF.normalizeSnapshot(raw, { lenient: true })); } catch { unreadable.push(raw); }
+  }
+  if (unreadable.length) {
+    const { snapshotQuarantine = [] } = await chrome.storage.local.get("snapshotQuarantine");
+    await chrome.storage.local.set({ snapshotQuarantine: [...snapshotQuarantine, ...unreadable], snapshots: valid });
+  }
+  return valid;
+}
+async function readQuarantine() {
+  const { snapshotQuarantine = [] } = await chrome.storage.local.get("snapshotQuarantine");
+  return Array.isArray(snapshotQuarantine) ? snapshotQuarantine : [];
 }
 async function writeSnapshots(snapshots, { allowTrim = true } = {}) {
   const settings = await getSettings();
@@ -24,14 +39,20 @@ async function captureSnapshot({ automatic = false } = {}) {
   const savedWindows = windows.filter(win => !win.incognito && win.tabs?.length).map(win => ({
     focused: win.focused,
     groups: groups.filter(g => g.windowId === win.id).map(g => ({ key: String(g.id), title: g.title, color: g.color,
-      collapsed: g.collapsed, keepExpanded: !!state.groups[g.id]?.keepExpanded })),
+      collapsed: g.collapsed, keepExpanded: keepsExpanded(state, g) })),
     tabs: [...win.tabs].sort((a, b) => a.index - b.index).map(t => ({ url: t.pendingUrl || t.url || "chrome://newtab/",
       title: t.title || "", pinned: t.pinned, active: t.active, groupKey: t.groupId >= 0 ? String(t.groupId) : null }))
   }));
-  const snapshot = TF.normalizeSnapshot({ version: 2, id: TF.id(), name: "", timestamp: Date.now(), windows: savedWindows });
+  const total = savedWindows.reduce((n, win) => n + win.tabs.length, 0);
+  // Chrome can run with no normal windows (common on macOS). Nothing to save is not an error.
+  if (!total) return { skipped: true, message: "There are no open windows to save." };
+  // Lenient: a tab that breaks a limit (such as a URL over 32 KB) is left out
+  // instead of failing the whole snapshot.
+  const snapshot = TF.normalizeSnapshot({ version: 2, id: TF.id(), name: "", timestamp: Date.now(), windows: savedWindows }, { lenient: true });
+  const omitted = total - snapshot.windows.reduce((n, win) => n + win.tabs.length, 0);
   const { removed } = await writeSnapshots([snapshot, ...await readSnapshots()]);
-  await chrome.storage.session.set({ lastError: null });
-  return { snapshotId: snapshot.id, message: `Snapshot saved.${removed ? ` ${removed} older snapshot(s) removed by retention limits.` : ""}` };
+  return { snapshotId: snapshot.id, omitted, message: `Snapshot saved.${omitted ? ` ${omitted} tab(s) left out: their address is too long to save or more than 5,000 tabs are open.` : ""}` +
+    `${removed ? ` ${removed} older snapshot(s) removed by retention limits.` : ""}` };
 }
 async function importSnapshots(input) {
   const incoming = TF.parseImport(input); // Validate the entire file before writing anything.
@@ -55,7 +76,6 @@ async function restoreSnapshot(snapshotId, selection = null) {
   const total = source.reduce((n, win) => n + win.tabs.length, 0);
   if (!source.some(win => win.tabs.some(t => TF.httpUrl(t.url)))) throw Error("No HTTP or HTTPS tabs can be restored from this selection.");
   const result = { restored: 0, skipped: 0, failures: [], adjustments: [], windowIds: [] };
-  const state = await loadState();
   const focusedBefore = await chrome.windows.getLastFocused().catch(() => null);
   let focusTarget;
   restoring = true;
@@ -78,7 +98,6 @@ async function restoreSnapshot(snapshotId, selection = null) {
           // Insert before the placeholder in saved order. Moving individual
           // grouped tabs later could inadvertently split a native Chrome group.
           const live = await chrome.tabs.create({ windowId: win.id, url: tab.url, pinned: tab.pinned, active: false, index: created.length });
-          state.tabOverrides[live.id] = "manual";
           created.push({ saved: tab, id: live.id });
           result.restored++;
         } catch (err) { result.failures.push(`${tab.url}: ${err.message}`); }
@@ -89,9 +108,9 @@ async function restoreSnapshot(snapshotId, selection = null) {
         const ids = created.filter(t => t.saved.groupKey === group.key).map(t => t.id);
         if (!ids.length) continue;
         try {
-          const id = await assignGroup(ids);
+          // Without an explicit window Chrome would move the tabs into the focused window.
+          const id = await chrome.tabs.group({ tabIds: ids, createProperties: { windowId: win.id } });
           await chrome.tabGroups.update(id, { title: group.title, color: group.color, collapsed: false });
-          state.groups[id] = { mode: "manual", keepExpanded: group.keepExpanded, routeKey: null, title: group.title, color: group.color };
           groupIds.set(group.key, id);
         } catch (err) { result.failures.push(`Group ${group.title || "Untitled"}: ${err.message}`); }
       }
@@ -109,17 +128,15 @@ async function restoreSnapshot(snapshotId, selection = null) {
         catch (err) { result.failures.push(`Group state: ${err.message}`); }
       }
       if (placeholder != null && created.length) await chrome.tabs.remove(placeholder).catch(err => result.failures.push(`Blank tab: ${err.message}`));
-      state.manualOrder[win.id] = true;
-      await saveState(state); // Durable checkpoints between windows.
     }
     if (focusTarget) await chrome.windows.update(focusTarget, { focused: true }).catch(err => result.failures.push(`Window focus: ${err.message}`));
     else if (focusedBefore) await chrome.windows.update(focusedBefore.id, { focused: true }).catch(() => {});
-    state.undo = null;
-    await saveState(state);
   } finally {
     restoring = false;
     await chrome.storage.session.set({ restoreInProgress: false, restoreWindowIds: [] });
   }
+  // Restored windows follow the same rules as every other window.
+  void scheduleReconcile(result.windowIds);
   result.partial = result.skipped > 0 || result.failures.length > 0 || result.adjustments.length > 0 || result.restored !== total;
   result.message = `Restored ${result.restored} of ${total} tabs in ${result.windowIds.length} window(s).${result.skipped ? ` ${result.skipped} unsupported URL(s) skipped.` : ""}${result.failures.length ? ` ${result.failures.length} operation(s) failed; see details.` : ""}${result.adjustments.length ? ` ${result.adjustments.length} group state(s) adjusted; see details.` : ""}`;
   return result;

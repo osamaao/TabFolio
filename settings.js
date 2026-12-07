@@ -1,4 +1,4 @@
-const booleanKeys = ["autoGroup", "sortAlpha", "autoCollapse", "detectDupes", "snapshotsEnabled"];
+const booleanKeys = ["autoGroup", "autoCollapse", "detectDupes", "snapshotsEnabled"];
 const numberKeys = ["autoCollapseDelay", "snapshotInterval", "snapshotMax"];
 const domainKeys = ["excludedDomains", "platformDomains"];
 const $ = id => document.getElementById(id);
@@ -7,6 +7,7 @@ async function init() {
   for (const key of booleanKeys) $(key).checked = settings[key];
   for (const key of numberKeys) $(key).value = settings[key];
   for (const key of domainKeys) $(key).value = settings[key].join("\n");
+  $("groupRules").value = settings.groupRules.map(rule => `${rule.name}: ${rule.domains.join(", ")}`).join("\n");
   $("platformList").textContent = TF.platforms.join(", ");
   const commands = await chrome.commands.getAll();
   $("shortcuts").replaceChildren();
@@ -23,6 +24,7 @@ $("settingsForm").addEventListener("submit", async event => {
       if (lines.length > 100 || lines.some(s => !TF.parseDomain(s))) throw Error("Enter up to 100 valid domains per list, one per line.");
       patch[key] = lines.map(TF.parseDomain);
     }
+    patch.groupRules = TF.parseGroupRules($("groupRules").value);
     await UI.act("saveSettings", { patch });
   } catch (err) { UI.status(err.message, true); }
   finally { $("save").disabled = false; }

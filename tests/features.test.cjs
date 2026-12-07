@@ -6,116 +6,47 @@ const {browser, START} = require('./browser.cjs');
 async function newTab(b,url,options={}) { const tab=await b.chrome.tabs.create({url,active:false,...options}); await b.drain(); return b.tabs.get(tab.id); }
 function sample(overrides={}) { return {version:2,id:'sample',timestamp:START,name:'Research',windows:[{focused:true,groups:[{key:'g',title:'Work',color:'blue',collapsed:false}],tabs:[{url:'https://example.com/',title:'Example',groupKey:'g',pinned:false,active:true}]}],...overrides}; }
 
-test('unrelated platform domains with the same label stay in different automatic groups', async()=>{
-  const b=browser(); await b.drain();
-  const a=await newTab(b,'https://docs.google.com/a'), c=await newTab(b,'https://docs.github.com/b');
-  assert.notEqual(a.groupId,c.groupId); assert.equal(b.groups.get(a.groupId).title,'docs'); assert.equal(b.groups.get(c.groupId).title,'docs');
-  const d=await newTab(b,'https://docs.google.com/c'); assert.equal(a.groupId,d.groupId);
-});
-test('unknown groups are protected on upgrade and navigation',async()=>{
-  const b=browser(); await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://newsite.com/'}); await b.drain();
-  assert.equal(b.tabs.get(1).groupId,10); assert.equal(b.groups.get(10).title,'one');
-});
-test('new and initially blank tabs reuse an existing protected YouTube group',async()=>{
+test('editing an automatically grouped tab follows the URL from onUpdated',async()=>{
   const b=browser();await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://www.youtube.com/'});await b.drain();
-  await b.request('renameGroup',{groupId:10,title:'youtube'});
-  await b.request('groupPolicy',{groupId:10,patch:{keepExpanded:true}});
-  const before=b.groups.size;
-  const blank=await newTab(b,'chrome://newtab/');
-  await b.chrome.tabs.update(blank.id,{url:'https://youtube.com/watch?v=first'});await b.drain();
-  const opened=await newTab(b,'https://www.youtube.com/watch?v=second');
-  assert.equal(b.tabs.get(blank.id).groupId,10);assert.equal(opened.groupId,10);assert.equal(b.groups.size,before);
-  assert.equal(b.tabs.get(1).groupId,10);assert.equal(b.groups.get(10).title,'youtube');assert.equal(b.groups.get(10).color,'blue');
-  assert.equal(b.session.automationState.groups[10].mode,'manual');assert.equal(b.session.automationState.groups[10].keepExpanded,true);
-  await b.chrome.tabs.update(opened.id,{url:'https://unrelated.com/'});await b.drain();
-  assert.equal(b.tabs.get(opened.id).groupId,10);assert.deepEqual(b.errors,[]);
+  const tab=await newTab(b,'https://first.example.com/');
+  const sourceGroup=tab.groupId;
+  const destination=await newTab(b,'https://second.example.org/');
+  // Chrome can expose the previous page through pendingUrl while reporting the
+  // newly edited address in change.url. The event URL is the authoritative one.
+  b.tabs.get(tab.id).pendingUrl=tab.url;
+  await b.chrome.tabs.update(tab.id,{url:'https://second.example.org/new'});await b.drain();
+  assert.equal(b.tabs.get(tab.id).groupId,destination.groupId);
+  assert.notEqual(b.tabs.get(tab.id).groupId,sourceGroup);
+  assert.deepEqual(b.errors,[]);
 });
-test('merged groups accept new copies of member URLs after worker and browser restarts',async()=>{
-  const b=browser({autoGroup:false});await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://youtube.com/'});await b.chrome.tabs.update(2,{url:'https://youtube.com/watch?v=saved'});await b.drain();
-  for(const groupId of [10,20])await b.request('renameGroup',{groupId,title:'youtube'});
-  await b.request('mergeSameNameGroups',{windowId:1});
-  b.settings.autoGroup=true;
-  for(const restart of ['restartWorker','restartBrowser']) {
-    await b[restart]();const tab=await newTab(b,'https://youtube.com/');
-    assert.equal(tab.groupId,10);assert.equal([...b.groups.values()].filter(g=>g.title==='youtube').length,1);
-  }
-  assert.equal(b.session.automationState.groups[10].mode,'manual');assert.deepEqual(b.errors,[]);
-});
-test('unknown site groups reuse live domains without requiring automatic ownership',async()=>{
-  const b=browser();b.groups.get(10).title=' YouTube ';b.tabs.get(1).url='https://www.youtube.com/watch?v=saved';await b.drain();
-  assert.equal(b.session.automationState.groups[10].routeKey,null);
-  const tab=await newTab(b,'https://youtube.com/watch?v=new');
-  assert.equal(tab.groupId,10);assert.equal(b.groups.size,2);assert.equal(b.groups.get(10).title,' YouTube ');assert.deepEqual(b.errors,[]);
-});
-test('matching manual-group labels cannot mix unrelated product domains',async()=>{
+test('completion retries routing with the committed URL after an edited address',async()=>{
   const b=browser();await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://docs.google.com/saved'});await b.drain();
-  await b.request('renameGroup',{groupId:10,title:'docs'});
-  const github=await newTab(b,'https://docs.github.com/new');assert.notEqual(github.groupId,10);
-  const google=await newTab(b,'https://docs.google.com/new');assert.equal(google.groupId,10);
-  assert.notEqual(google.groupId,github.groupId);assert.deepEqual(b.errors,[]);
+  const tab=await newTab(b,'https://first.example.com/');
+  const sourceGroup=tab.groupId;
+  const destination=await newTab(b,'https://second.example.org/');
+  const live=b.tabs.get(tab.id);
+  live.url='https://second.example.org/committed';
+  delete live.pendingUrl;
+  b.chrome.tabs.onUpdated.emit(tab.id,{status:'complete'},structuredClone(live));
+  await b.drain();
+  assert.equal(b.tabs.get(tab.id).groupId,destination.groupId);
+  assert.notEqual(b.tabs.get(tab.id).groupId,sourceGroup);
+  assert.deepEqual(b.errors,[]);
 });
-test('explicitly merged product groups accept new tabs for either member site',async()=>{
-  const b=browser({autoGroup:false});await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://docs.google.com/saved'});await b.chrome.tabs.update(2,{url:'https://docs.github.com/saved'});await b.drain();
-  for(const groupId of [10,20])await b.request('renameGroup',{groupId,title:'docs'});
-  await b.request('mergeSameNameGroups',{windowId:1});b.settings.autoGroup=true;
-  for(const url of ['https://docs.google.com/new','https://docs.github.com/new'])assert.equal((await newTab(b,url)).groupId,10);
-  assert.equal(b.groups.size,1);assert.equal(b.session.automationState.groups[10].mode,'manual');assert.deepEqual(b.errors,[]);
-});
-test('renamed automatic site groups retain their route for incoming tabs',async()=>{
-  const b=browser();await b.drain();const original=await newTab(b,'https://youtube.com/saved');const id=original.groupId;
-  await b.request('renameGroup',{groupId:id,title:'Videos'});
-  assert.equal((await newTab(b,'https://youtube.com/new')).groupId,id);
-  assert.equal(b.groups.get(id).title,'Videos');assert.equal(b.session.automationState.groups[id].mode,'manual');assert.deepEqual(b.errors,[]);
-});
-test('protected groups in other windows are never used as automatic destinations',async()=>{
-  const b=browser({autoGroup:false});await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://youtube.com/saved'});await b.drain();
-  await b.request('renameGroup',{groupId:10,title:'youtube'});b.settings.autoGroup=true;
-  const win=await b.chrome.windows.create({url:'https://youtube.com/new',focused:false});await b.drain();
-  const tab=b.tabs.get(win.tabs[0].id);assert.notEqual(tab.groupId,10);assert.equal(tab.windowId,win.id);
-  assert.equal(b.groups.get(10).windowId,1);assert.equal(b.groups.get(tab.groupId).windowId,win.id);assert.deepEqual(b.errors,[]);
-});
-test('concurrent incoming tabs all reuse the existing manual site group',async()=>{
-  const b=browser();await b.drain();await b.chrome.tabs.update(1,{url:'https://youtube.com/saved'});await b.drain();
-  await b.request('renameGroup',{groupId:10,title:'youtube'});
-  const created=await Promise.all(Array.from({length:20},(_,i)=>b.chrome.tabs.create({url:`https://youtube.com/watch?v=${i}`,active:false})));await b.drain();
-  for(const tab of created)assert.equal(b.tabs.get(tab.id).groupId,10);
-  assert.equal([...b.groups.values()].filter(g=>g.title==='youtube').length,1);assert.deepEqual(b.errors,[]);
-});
-test('a familiar group name alone cannot route unrelated pages into it',async()=>{
-  const b=browser();await b.drain();await b.request('renameGroup',{groupId:10,title:'youtube'});
-  const tab=await newTab(b,'https://youtube.com/new');
-  assert.notEqual(tab.groupId,10);assert.equal(b.tabs.get(1).groupId,10);assert.equal(b.groups.get(10).title,'youtube');assert.deepEqual(b.errors,[]);
-});
-test('explicit ungrouped overrides remain protected even when a site group exists',async()=>{
-  const b=browser({autoGroup:false});await b.drain();
-  await b.chrome.tabs.update(1,{url:'https://youtube.com/saved'});await b.drain();await b.request('renameGroup',{groupId:10,title:'youtube'});
-  const manual=await newTab(b,'https://youtube.com/watch?v=manual');await b.request('moveTab',{tabId:manual.id,groupId:-1});
-  assert.deepEqual(b.local.manualTabUrls,[manual.url]);
-  await b.restartBrowser();b.settings.autoGroup=true;
-  const copy=await newTab(b,manual.url);assert.equal(copy.groupId,-1);assert.equal(b.tabs.get(manual.id).groupId,-1);
-  assert.equal((await newTab(b,'https://youtube.com/new')).groupId,10);assert.deepEqual(b.errors,[]);
-});
-test('native manual ungrouping survives navigation and worker restart',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com/a');
-  await b.chrome.tabs.ungroup(tab.id); await b.drain(); await b.restartWorker();
-  await b.chrome.tabs.update(tab.id,{url:'https://example.com/b'}); await b.drain();
-  assert.equal(b.tabs.get(tab.id).groupId,-1);
-  await b.request('manageTab',{tabId:tab.id}); assert.ok(b.tabs.get(tab.id).groupId>=0);
-});
-test('native manual group rename protects its name and membership',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com/a'); const id=tab.groupId;
-  await b.chrome.tabGroups.update(id,{title:'My project'}); await b.drain();
-  await b.chrome.tabs.update(tab.id,{url:'https://other.com/'}); await b.drain();
-  assert.equal(b.tabs.get(tab.id).groupId,id); assert.equal(b.groups.get(id).title,'My project');
+test('URL updates with group metadata still follow automatic routing',async()=>{
+  const b=browser();await b.drain();
+  const tab=await newTab(b,'https://first.example.com/');
+  const sourceGroup=tab.groupId;
+  const destination=await newTab(b,'https://second.example.org/');
+  const live=b.tabs.get(tab.id);
+  live.url='https://second.example.org/combined-update';
+  b.chrome.tabs.onUpdated.emit(tab.id,{url:live.url,groupId:sourceGroup},structuredClone(live));
+  await b.drain();
+  assert.equal(b.tabs.get(tab.id).groupId,destination.groupId);
+  assert.deepEqual(b.errors,[]);
 });
 test('Keep expanded persists through a worker and browser restart',async()=>{
-  const b=browser(); await b.drain(); await b.request('groupPolicy',{groupId:20,patch:{keepExpanded:true}});
+  const b=browser(); await b.drain(); await b.request('keepExpanded',{groupId:20,keepExpanded:true});
   await b.restartWorker(); b.at(50); await b.scan(); assert.equal(b.isCollapsed(20),false);
   await b.restartBrowser(); b.at(100); await b.scan(); assert.equal(b.isCollapsed(20),false);
 });
@@ -125,22 +56,6 @@ test('timed pause suppresses grouping and collapse and expires',async()=>{
   b.at(14); await b.scan(); assert.equal(b.isCollapsed(20),false);
   b.at(16); await b.scan(); assert.equal(b.isCollapsed(20),true);
   await b.group(tab.id); assert.ok(b.tabs.get(tab.id).groupId>=0);
-});
-test('Undo restores original membership and protects the resulting arrangement',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com');
-  assert.ok(b.session.automationState.undo);
-  await b.request('undo'); assert.equal(b.tabs.get(tab.id).groupId,-1);
-  await b.chrome.tabs.update(tab.id,{url:'https://other.com'}); await b.drain(); assert.equal(b.tabs.get(tab.id).groupId,-1);
-});
-test('Undo refuses to overwrite a subsequently changed workspace',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com');
-  b.tabs.get(tab.id).index=0;
-  await assert.rejects(b.request('undo'),/changed/);
-  assert.equal(b.tabs.get(tab.id).index,0);
-});
-test('native group ordering disables later automatic sorting in that window',async()=>{
-  const b=browser(); await b.drain(); b.chrome.tabGroups.onMoved.emit(b.groups.get(10)); await b.drain();
-  assert.equal(b.session.automationState.manualOrder[1],true);
 });
 test('duplicate matching preserves query parameters, their order, routes and protocols',()=>{
   for(const [a,b] of [
@@ -160,6 +75,18 @@ test('duplicate close revalidates a selected URL after navigation',async()=>{
   b.tabs.get(a.id).url='https://different.com/';
   await assert.rejects(b.request('closeDuplicates',{selection:[{id:a.id,url:'https://same.com/'}]}),/changed/); assert.ok(b.tabs.has(a.id));
 });
+
+test('duplicate close does not remove a tab that becomes private during revalidation',async()=>{
+  const b=browser({autoGroup:false}); await b.drain(); const a=await newTab(b,'https://same.com/'); await newTab(b,'https://same.com/');
+  const get=b.chrome.tabs.get; let changed=false;
+  b.chrome.tabs.get=async id=>{
+    const tab=await get(id);
+    if (!changed && id===a.id) { changed=true; b.tabs.get(id).incognito=true; tab.incognito=true; }
+    return tab;
+  };
+  const result=await b.request('closeDuplicates',{selection:[{id:a.id,url:a.url}]});
+  assert.equal(result.closed,0); assert.ok(b.tabs.has(a.id));
+});
 test('manual snapshots work with automatic capture off and include ungrouped and pinned tabs',async()=>{
   const b=browser({snapshotsEnabled:false}); await b.drain(); await newTab(b,'https://pinned.com/',{pinned:true});
   await b.request('captureNow'); const saved=b.local.snapshots[0]; assert.equal(saved.windows[0].tabs.length,4);
@@ -171,7 +98,6 @@ test('capture/restore preserves multi-window groups, order, pins and active tabs
   await b.chrome.tabs.update(3,{url:'https://ungrouped.com/'}); await newTab(b,'https://pinned.com/',{pinned:true});
   const win=await b.chrome.windows.create({url:'https://windowtwo.com/',focused:false}); await b.drain();
   await b.request('captureNow'); const snapshot=b.local.snapshots[0];
-  b.settings.autoGroup=true;
   const restored=await b.request('restoreSnapshot',{snapshotId:snapshot.id}); assert.equal(restored.partial,false); assert.equal(restored.windowIds.length,2);
   for(const [i,id] of restored.windowIds.entries()) {
     const live=[...b.tabs.values()].filter(t=>t.windowId===id).sort((a,c)=>a.index-c.index);
@@ -227,30 +153,20 @@ test('normal operations do not log background errors',async()=>{
   const b=browser(); await b.drain(); await newTab(b,'https://example.com'); await b.request('captureNow'); await b.scan(); await b.drain(); assert.deepEqual(b.errors,[]);
 });
 
-test('manual ungrouping and manual order survive browser restart',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com/a');
-  await b.chrome.tabs.ungroup(tab.id); b.chrome.tabGroups.onMoved.emit(b.groups.get(10)); await b.drain(); await b.restartBrowser();
-  await b.chrome.tabs.update(tab.id,{url:'https://example.com/b'}); await b.drain();
-  assert.equal(b.tabs.get(tab.id).groupId,-1); assert.equal(b.session.automationState.manualOrder[1],true);
-});
-test('native manual regrouping is not mistaken for an internal operation',async()=>{
-  const b=browser(); await b.drain(); const tab=await newTab(b,'https://example.com/a');
-  await b.chrome.tabs.group({tabIds:tab.id,groupId:20}); await b.drain(); await b.chrome.tabs.update(tab.id,{url:'https://changed.com'}); await b.drain();
-  assert.equal(b.tabs.get(tab.id).groupId,20); assert.equal(b.session.automationState.groups[20].mode,'manual');
-});
 test('snapshot grouping failures keep tabs and report incomplete layout',async()=>{
   const b=browser(); await b.drain(); b.local.snapshots=[sample()];
   b.chrome.tabs.group=async()=>{throw Error('Grouping is temporarily unavailable');};
   const result=await b.request('restoreSnapshot',{snapshotId:'sample'});
   assert.equal(result.restored,1); assert.equal(result.partial,true); assert.match(result.failures[0],/Grouping/);
-  const restored=[...b.tabs.values()].find(t=>t.windowId===result.windowIds[0]); assert.equal(restored.groupId,-1); assert.equal(b.session.automationState.tabOverrides[restored.id],'manual');
+  const restored=[...b.tabs.values()].find(t=>t.windowId===result.windowIds[0]); assert.equal(restored.groupId,-1);
 });
-test('interrupted restore protects opened tabs when the worker recovers',async()=>{
+test('an interrupted restore is reported, its tabs kept, and its windows organized when the worker recovers',async()=>{
   const b=browser({autoGroup:false}); await b.drain();
   const win=await b.chrome.windows.create({url:'https://restored.com',focused:false}); await b.drain();
   b.session.restoreInProgress=true; b.session.restoreWindowIds=[win.id]; b.settings.autoGroup=true;
-  await b.restartWorker(); await b.chrome.tabs.update(win.tabs[0].id,{url:'https://restored.com/next'}); await b.drain();
-  assert.equal(b.tabs.get(win.tabs[0].id).groupId,-1); assert.match(b.session.lastError,/interrupted/);
+  await b.restartWorker();
+  assert.ok(b.tabs.has(win.tabs[0].id)); assert.equal(b.groups.get(b.tabs.get(win.tabs[0].id).groupId).title,'restored');
+  assert.match(b.session.lastError.message,/interrupted/); assert.equal(b.session.restoreInProgress,false);
 });
 test('collapsed groups and inactive window selections survive restore',async()=>{
   const b=browser(); await b.drain(); const saved=sample();
@@ -268,18 +184,18 @@ test('non-restorable imports cannot execute javascript or extension URLs',async(
 test('private windows and their URLs are excluded from snapshots and durable preferences',async()=>{
   const b=browser({autoGroup:false}); await b.drain(); b.tabs.get(2).incognito=true;
   b.windows.set(2,{id:2,incognito:true,focused:false,type:'normal'}); b.tabs.get(2).windowId=2; b.groups.get(20).windowId=2;
-  await b.request('groupPolicy',{groupId:20,patch:{keepExpanded:true}}); await b.request('captureNow');
-  assert.equal(b.local.snapshots[0].windows.length,1); assert.ok(!JSON.stringify(b.local.groupPreferences).includes('two.com'));
+  await b.request('captureNow');
+  assert.equal(b.local.snapshots[0].windows.length,1); assert.ok(!JSON.stringify(b.local).includes('two.com'));
 });
 test('retention trims oldest snapshots without dropping the newest',async()=>{
   const b=browser({snapshotMax:2}); await b.drain(); b.local.snapshots=[sample({id:'first'}),sample({id:'oldest'})];
   const result=await b.request('captureNow'); assert.equal(b.local.snapshots.length,2); assert.equal(b.local.snapshots[0].id,result.snapshotId); assert.equal(b.local.snapshots[1].id,'first');
 });
-test('100 tabs can be indexed and grouped with no duplicate groups for a domain',async()=>{
+test('startup repairs a stale auto-collapse alarm',async()=>{
   const b=browser(); await b.drain();
-  await Promise.all(Array.from({length:100},(_,i)=>b.chrome.tabs.create({url:`https://site${i%10}.com/page${i}`,active:false}))); await b.drain();
-  const model=await b.request('getModel'); assert.equal(model.tabs.length,103);
-  const policies=Object.values(model.state.groups).filter(p=>p.mode==='auto'); assert.equal(policies.length,10); assert.equal(new Set(policies.map(p=>p.routeKey)).size,10); assert.deepEqual(b.errors,[]);
+  b.alarms.set('tabfolio-auto-collapse',{periodInMinutes:60});
+  b.chrome.runtime.onStartup.emit(); await b.drain();
+  assert.equal(b.alarms.get('tabfolio-auto-collapse').periodInMinutes,1);
 });
 
 test('installation waits for callback-based menu removal on Chrome 116',async()=>{
@@ -293,24 +209,13 @@ test('installation waits for callback-based menu removal on Chrome 116',async()=
   b.chrome.runtime.onInstalled.emit({reason:'update'});await b.drain();
   assert.equal(created.length,6);assert.equal(new Set(created.map(item=>item.id)).size,6);
   assert.equal(created[0].title,'TabFolio');assert.equal(created[0].parentId,undefined);
-  for(const child of created.slice(1))assert.equal(child.parentId,created[0].id);
-  assert.equal(created.find(item=>item.id==='atg-merge-groups').title,'Merge identical groups');
-  assert.deepEqual(created.slice(1).map(item=>item.title),['Open tab panel','Exclude this domain','Keep this tab ungrouped','Collapse idle groups','Merge identical groups']);
+  const top=created.filter(item=>item.parentId===created[0].id);
+  assert.deepEqual(top.map(item=>item.title),['Open tab panel','Add this site to','Exclude this domain','Collapse idle groups']);
+  assert.deepEqual(created.filter(item=>item.parentId==='atg-add-to').map(item=>item.title),['Create a group in Settings…']);
+  assert.ok(!created.some(item=>/Organize/.test(item.title)),'Organize all tabs is no longer a menu item');
   assert.deepEqual(b.errors,[]);assert.ok(!b.local.snapshots);
 });
 
-test('Undo preserves Keep expanded preferences on unaffected groups',async()=>{
-  const b=browser();await b.drain();await b.request('groupPolicy',{groupId:20,patch:{keepExpanded:true}});
-  await newTab(b,'https://example.com');await b.request('undo');
-  assert.equal(b.session.automationState.groups[20].keepExpanded,true);
-});
-test('groups restored after worker startup can still recover their preferences',async()=>{
-  const b=browser();await b.drain();await b.request('groupPolicy',{groupId:20,patch:{keepExpanded:true}});
-  const group=structuredClone(b.groups.get(20)),tab=structuredClone(b.tabs.get(2));
-  b.groups.delete(20);b.tabs.delete(2);await b.restartBrowser();
-  b.groups.set(20,group);b.tabs.set(2,tab);
-  await b.request('getModel');assert.equal(b.session.automationState.groups[20].keepExpanded,true);
-});
 test('browser startup gives reused group IDs a fresh idle grace period',async()=>{
   const b=browser();await b.drain();b.storage.groupActivity={20:START};b.at(30);
   b.chrome.runtime.onStartup.emit();await b.drain();await b.scan();assert.equal(b.isCollapsed(20),false);
@@ -324,11 +229,19 @@ test('refreshing the panel with unmatched groups does not write state again',asy
   await b.request('getModel');await b.request('getModel');
   assert.equal(writes,0);
 });
-test('late restored ungrouped tabs recover protection and can explicitly opt back in',async()=>{
-  const b=browser();await b.drain();const tab=await newTab(b,'https://example.com/manual');
-  await b.chrome.tabs.ungroup(tab.id);await b.drain();
-  b.tabs.delete(tab.id);await b.restartBrowser();
-  const restored=await newTab(b,tab.url);assert.equal(restored.groupId,-1);
-  await b.request('manageTab',{tabId:restored.id});assert.ok(b.tabs.get(restored.id).groupId>=0);
-  await b.request('getModel');assert.equal(b.session.automationState.tabOverrides[restored.id],'auto');
+
+test('Keep expanded follows the group name through a restart that assigns new group IDs',async()=>{
+  const b=browser();await b.drain();await b.request('keepExpanded',{groupId:20,keepExpanded:true});
+  assert.deepEqual(b.local.keepExpanded,['two']);
+  const group=structuredClone(b.groups.get(20)),tab=structuredClone(b.tabs.get(2));
+  b.groups.delete(20);b.tabs.delete(2);await b.restartBrowser();
+  b.groups.set(99,{...group,id:99});b.tabs.set(2,{...tab,groupId:99});
+  b.storage.groupActivity={99:b.now};b.at(60);await b.scan();assert.equal(b.isCollapsed(99),false);
+  await b.request('keepExpanded',{groupId:99,keepExpanded:false});assert.deepEqual(b.local.keepExpanded,[]);
+});
+test('concurrent incoming tabs for one site all join a single group',async()=>{
+  const b=browser();await b.drain();
+  const created=await Promise.all(Array.from({length:20},(_,i)=>b.chrome.tabs.create({url:`https://youtube.com/watch?v=${i}`,active:false})));await b.drain();
+  const ids=new Set(created.map(tab=>b.tabs.get(tab.id).groupId));
+  assert.equal(ids.size,1);assert.equal(b.groups.get([...ids][0]).title,'youtube');assert.deepEqual(b.errors,[]);
 });

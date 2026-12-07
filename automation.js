@@ -1,436 +1,232 @@
-// All operations that rearrange tabs or write automation state share one queue.
+// TabFolio owns the layout of every normal window: each site has one group per
+// window, named after the site (or after the user's group rule that lists it),
+// and groups are kept in A–Z order. Changes made
+// by hand are never tracked or protected. Any change schedules a reconciliation,
+// which is idempotent: a window that already matches the rules is left untouched.
 let operationQueue = Promise.resolve();
-let interactionRevision = 0;
 let restoring = false;
-const expectedMembership = new Map();
-const expectedMoves = new Map();
+let reconcileQueued = false;
+let reconcileEverything = false;
+const dirtyWindows = new Set();
+const DRAG_RETRY_MS = 500;
+const DRAG_RETRY_LIMIT = 120;
+let dragRetries = 0;
+let dragRetryTimer = null;
+// Windows waiting for the pending drag retry. Every window that hits a drag
+// joins it, so none is left for the once-a-minute check.
+const dragRetryWindows = new Set();
 
 function exclusive(fn) {
   const next = operationQueue.then(fn);
   operationQueue = next.catch(() => {});
   return next;
 }
+// Background failures nobody is watching are kept as one notice until the user
+// dismisses it. Each notice has its own ID so a page shows it once, and a later
+// success never clears an unrelated notice.
+function reportError(message) {
+  return chrome.storage.session.set({ lastError: { id: TF.id(), message } }).catch(() => {});
+}
 function eventTask(fn) {
   return exclusive(fn).catch(async err => {
     console.warn("[TabFolio]", err);
-    await chrome.storage.session.set({ lastError: err.message }).catch(() => {});
+    await reportError(err.message);
   });
 }
 async function getSettings() { return TF.settings(await chrome.storage.sync.get(TF.defaults)); }
-function groupSignature(group, tabs) {
-  return JSON.stringify([group.title, group.color, tabs.filter(t => t.groupId === group.id).map(t => t.url || t.pendingUrl || "").sort()]);
-}
+
+// The only durable automation state: a timed pause and the names of groups
+// that should never auto-collapse. Site group names are stable across browser
+// restarts, unlike Chrome's group IDs.
 async function loadState() {
-  const { automationState } = await chrome.storage.session.get("automationState");
-  if (automationState) {
-    const [groups, tabs] = await Promise.all([chrome.tabGroups.query({}), chrome.tabs.query({})]);
-    const pending = groups.filter(g => !automationState.groups[g.id] || automationState.groups[g.id].matchPending);
-    const changed = bindPreferences(automationState, pending, tabs);
-    const tabsChanged = bindManualTabs(automationState, tabs);
-    // Reading the panel model must not trigger another storage refresh unless
-    // Chrome actually restored a previously unseen preference.
-    if (changed || tabsChanged) await chrome.storage.session.set({ automationState });
-    return automationState;
-  }
-  const [{ groupPreferences = [], manualTabUrls = [], pauseUntil = 0 }, groups, tabs] = await Promise.all([
-    chrome.storage.local.get(["groupPreferences", "manualTabUrls", "pauseUntil"]), chrome.tabGroups.query({}), chrome.tabs.query({})]);
-  const state = { groups: {}, tabOverrides: {}, manualOrder: {}, pauseUntil, undo: null,
-    startupPreferences: groupPreferences, startupManualTabUrls: manualTabUrls };
-  bindPreferences(state, groups, tabs);
-  bindManualTabs(state, tabs);
-  await chrome.storage.session.set({ automationState: state });
-  return state;
-}
-function bindPreferences(state, groups, tabs) {
-  let changed = false;
-  for (const group of groups) {
-    const signature = groupSignature(group, tabs);
-    const matches = (state.startupPreferences || []).filter(p => p.signature === signature);
-    // Ambiguous or previously unknown groups are always treated as user-owned.
-    const preference = matches.length === 1 ? matches[0] : {};
-    const policy = { mode: preference.mode || "manual", routeKey: preference.routeKey || null,
-      keepExpanded: !!preference.keepExpanded, title: group.title, color: group.color, matchPending: matches.length === 0 };
-    if (JSON.stringify(state.groups[group.id]) !== JSON.stringify(policy)) {
-      state.groups[group.id] = policy;
-      changed = true;
-    }
-    if (preference.orderLocked && !state.manualOrder[group.windowId]) { state.manualOrder[group.windowId] = true; changed = true; }
-  }
-  return changed;
-}
-function bindManualTabs(state, tabs) {
-  const saved = new Set(state.startupManualTabUrls || []);
-  let changed = false;
-  for (const tab of tabs) if (!tab.incognito && tab.groupId < 0 && state.tabOverrides[tab.id] == null && saved.has(tab.pendingUrl || tab.url)) {
-    state.tabOverrides[tab.id] = "manual";
-    changed = true;
-  }
-  return changed;
+  const { pauseUntil = 0, keepExpanded = [] } = await chrome.storage.local.get(["pauseUntil", "keepExpanded"]);
+  return { pauseUntil: Number(pauseUntil) || 0,
+    keepExpanded: Array.isArray(keepExpanded) ? keepExpanded.filter(title => typeof title === "string" && title) : [] };
 }
 async function saveState(state) {
-  const [groups, tabs] = await Promise.all([chrome.tabGroups.query({}), chrome.tabs.query({})]);
-  const liveGroups = new Set(groups.map(g => String(g.id)));
-  const liveTabs = new Set(tabs.map(t => String(t.id)));
-  for (const key of Object.keys(state.groups)) if (!liveGroups.has(key)) delete state.groups[key];
-  for (const key of Object.keys(state.tabOverrides)) if (!liveTabs.has(key)) delete state.tabOverrides[key];
-  await chrome.storage.session.set({ automationState: state });
-  await chrome.storage.local.set({ pauseUntil: state.pauseUntil,
-    // Group policies already protect grouped tabs. Persist URL-based overrides
-    // only for ungrouped tabs, otherwise a new copy of a merged member's URL
-    // inherits a manual override on restart and cannot join its site group.
-    manualTabUrls: [...new Set(tabs.filter(t => !t.incognito && t.groupId < 0 && state.tabOverrides[t.id] === "manual").map(t => t.pendingUrl || t.url).filter(Boolean))],
-    groupPreferences: groups.filter(group => tabs.some(t => !t.incognito && t.groupId === group.id))
-      .map(group => ({ ...state.groups[group.id], orderLocked: !!state.manualOrder[group.windowId], signature: groupSignature(group, tabs) })) });
+  await chrome.storage.local.set({ pauseUntil: state.pauseUntil, keepExpanded: [...new Set(state.keepExpanded)].slice(0, 500) });
 }
-const policyFor = (state, group) => state.groups[group.id] ||= { mode: "manual", keepExpanded: false, routeKey: null, title: group.title, color: group.color };
 const isPaused = state => state.pauseUntil > Date.now();
+const keepsExpanded = (state, group) => !!group?.title && state.keepExpanded.includes(group.title);
+// Chrome can keep a stale pendingUrl after reporting a newly edited address.
+// Once Chrome has reported a tab's current URL, or the load is complete, trust it.
+const reportedUrls = new Map();
+const tabUrl = tab => tab.status === "complete" || (tab.url && reportedUrls.get(tab.id) === tab.url) ? tab.url : tab.pendingUrl || tab.url;
+const titleOrder = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+const compareTitles = (a, b) => Number(!a.trim()) - Number(!b.trim()) || titleOrder.compare(a.trim(), b.trim());
+// Chrome refuses tab edits while the user is dragging; retry once the drag ends.
+const isDragError = err => /dragging/i.test(err?.message || "");
+// A tab or group closed between reading and editing the window. The close
+// event schedules another pass, so this is not a failure.
+const isGoneError = err => /no (tab|group|window) with id|not found/i.test(err?.message || "");
 
-function expectMembership(ids, target) {
-  for (const id of [].concat(ids)) {
-    const pending = expectedMembership.get(id) || [];
-    pending.push({ target, until: Date.now() + 10000 });
-    expectedMembership.set(id, pending);
-  }
-}
-function consumeMembership(tabId, groupId) {
-  const pending = (expectedMembership.get(tabId) || []).filter(p => p.until > Date.now());
-  const index = pending.findIndex(p => p.target === groupId || p.target === "new" && groupId >= 0);
-  if (index >= 0) pending.splice(index, 1);
-  if (pending.length) expectedMembership.set(tabId, pending); else expectedMembership.delete(tabId);
-  return index >= 0;
-}
-async function assignGroup(tabIds, groupId) {
-  expectMembership(tabIds, groupId ?? "new");
-  try { return await chrome.tabs.group(groupId == null ? { tabIds } : { tabIds, groupId }); }
-  catch (err) { for (const id of [].concat(tabIds)) expectedMembership.delete(id); throw err; }
-}
-async function ungroupTabs(tabIds) {
-  expectMembership(tabIds, -1);
-  try { await chrome.tabs.ungroup(tabIds); }
-  catch (err) { for (const id of [].concat(tabIds)) expectedMembership.delete(id); throw err; }
-}
-async function layout(windowId) {
-  const tabs = (await chrome.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
-  const groups = await chrome.tabGroups.query({ windowId });
-  return { windowId, tabs: tabs.map(t => ({ id: t.id, groupId: t.groupId, pinned: t.pinned, index: t.index })),
-    groups: groups.map(g => ({ id: g.id, title: g.title, color: g.color, collapsed: g.collapsed })).sort((a, b) => a.id - b.id) };
-}
-function sameLayout(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
-
-async function existingRouteGroup(groups, target, settings, state, incomingTabId) {
-  const automatic = groups.find(g => state.groups[g.id]?.mode === "auto" && state.groups[g.id]?.routeKey === target.key);
-  if (automatic) return automatic;
-  const candidates = groups.filter(group => {
-    const policy = policyFor(state, group);
-    return policy.mode === "manual" && (policy.routeKey === target.key || (group.title || "").trim().toLowerCase() === target.title);
+function scheduleReconcile(windowIds = null) {
+  if (restoring) return Promise.resolve();
+  if (windowIds === null) reconcileEverything = true;
+  else for (const id of [].concat(windowIds)) if (Number.isInteger(id) && id >= 0) dirtyWindows.add(id);
+  // Bursts of events collapse into one queued pass that reads the latest state.
+  if (reconcileQueued) return Promise.resolve();
+  reconcileQueued = true;
+  return eventTask(async () => {
+    reconcileQueued = false;
+    const scope = reconcileEverything ? null : new Set(dirtyWindows);
+    reconcileEverything = false;
+    dirtyWindows.clear();
+    if (scope?.size === 0) return;
+    const result = await reconcileWindows(scope);
+    if (result.failures.length) console.warn("[TabFolio] organization incomplete:", result.failures.join("; "));
+    await refreshBadge();
   });
-  if (!candidates.length) return;
-  const tabs = await chrome.tabs.query({ windowId: candidates[0].windowId });
-  // A matching name identifies a possible site group; live member URLs confirm
-  // its domain. This also recognizes every site in an explicitly merged group
-  // without confusing unrelated product domains that share a label such as docs.
-  const members = group => tabs.filter(t => t.groupId === group.id && t.id !== incomingTabId);
-  return candidates.filter(group => {
-    const entries = members(group);
-    return entries.length && entries.every(t => !t.incognito && !t.pinned) &&
-      entries.some(t => TF.route(t.pendingUrl || t.url, settings)?.key === target.key);
-  }).sort((a, b) => Math.min(...members(a).map(t => t.index)) - Math.min(...members(b).map(t => t.index)))[0];
+}
+function retryAfterDrag(windowIds) {
+  if (dragRetries >= DRAG_RETRY_LIMIT) return;
+  for (const id of windowIds) dragRetryWindows.add(id);
+  if (dragRetryTimer) return;
+  dragRetries++;
+  dragRetryTimer = setTimeout(() => {
+    dragRetryTimer = null;
+    const pending = [...dragRetryWindows];
+    dragRetryWindows.clear();
+    void scheduleReconcile(pending);
+  }, DRAG_RETRY_MS);
 }
 
-async function groupTabInternal(tab, settings, state) {
-  if (!settings.autoGroup || isPaused(state) || tab.pinned || tab.incognito || state.tabOverrides[tab.id] === "manual") return false;
-  const target = TF.route(tab.pendingUrl || tab.url, settings);
-  if (!target) return false;
-  const groups = await chrome.tabGroups.query({ windowId: tab.windowId });
-  const current = groups.find(g => g.id === tab.groupId);
-  if (current) {
-    const policy = policyFor(state, current);
-    if (policy.mode !== "auto") return false;
-    if (policy.routeKey === target.key) return false;
+// Decide, without editing anything, where every tab in one window belongs.
+function planWindow(tabs, groups, settings) {
+  const sites = new Map(), ungroup = [];
+  let checked = 0;
+  for (const tab of tabs) {
+    if (tab.pinned || tab.incognito) continue;
+    checked++;
+    const route = TF.route(tabUrl(tab), settings);
+    if (!route) { if (tab.groupId >= 0) ungroup.push(tab.id); continue; }
+    if (!sites.has(route.key)) sites.set(route.key, { route, tabs: [], target: null });
+    sites.get(route.key).tabs.push(tab);
   }
-  const existing = await existingRouteGroup(groups, target, settings, state, tab.id);
-  const id = await assignGroup(tab.id, existing?.id);
-  if (existing) {
-    policyFor(state, existing).matchPending = false;
-    await chrome.tabGroups.update(id, { collapsed: false });
-  } else {
-    await chrome.tabGroups.update(id, { title: target.title, color: target.color, collapsed: false });
-    state.groups[id] = { mode: "auto", routeKey: target.key, keepExpanded: false, title: target.title, color: target.color };
+  // Compact labels ("github"), unless two sites in this window share one; then
+  // both use their full domains ("github.com", "github.io"). A group rule always
+  // keeps the name the user gave it; a site sharing that name uses its domain.
+  const labels = new Map();
+  const label = route => route.title.toLowerCase();
+  for (const { route } of sites.values()) labels.set(label(route), (labels.get(label(route)) || 0) + 1);
+  for (const site of sites.values()) site.title = !site.route.rule && labels.get(label(site.route)) > 1 ? site.route.key : site.route.title;
+  const position = new Map(groups.map(g => [g.id, Math.min(...tabs.filter(t => t.groupId === g.id).map(t => t.index))]));
+  const members = (site, group) => site.tabs.filter(t => t.groupId === group.id).length;
+  const claimed = new Set();
+  const best = (site, candidates) => candidates.filter(g => !claimed.has(g.id))
+    .sort((a, b) => members(site, b) - members(site, a) || position.get(a.id) - position.get(b.id))[0] || null;
+  // Reuse a group already carrying the site's name, then one carrying its full
+  // domain from an earlier label collision. Otherwise adopt the group holding
+  // most of the site's tabs and rename it, keeping its color and state.
+  for (const name of [site => site.title, site => site.route.key]) {
+    for (const site of [...sites.values()].filter(s => !s.target)) {
+      site.target = best(site, groups.filter(g => g.title === name(site)));
+      if (site.target) claimed.add(site.target.id);
+    }
   }
-  await touchGroup(id);
+  for (const site of [...sites.values()].filter(s => !s.target).sort((a, b) => b.tabs.length - a.tabs.length)) {
+    site.target = best(site, groups.filter(g => members(site, g) > 0));
+    if (site.target) claimed.add(site.target.id);
+  }
+  return { checked, ungroup, sites: [...sites.values()] };
+}
+
+async function reconcileWindow(windowId, settings, result) {
+  const run = async fn => {
+    try { await fn(); return true; }
+    catch (err) {
+      if (isDragError(err)) { result.dragging = true; if (!result.draggedWindows.includes(windowId)) result.draggedWindows.push(windowId); }
+      else if (!isGoneError(err)) result.failures.push(err.message);
+      return false;
+    }
+  };
+  const [tabs, groups] = await Promise.all([chrome.tabs.query({ windowId }), chrome.tabGroups.query({ windowId })]);
+  tabs.sort((a, b) => a.index - b.index);
+  const plan = planWindow(tabs, groups, settings);
+  result.checkedTabs += plan.checked;
+  if (plan.ungroup.length && await run(() => chrome.tabs.ungroup(plan.ungroup))) result.ungroupedTabs += plan.ungroup.length;
+  for (const site of plan.sites) {
+    const outside = site.tabs.filter(t => t.groupId !== site.target?.id).map(t => t.id);
+    let id = site.target?.id;
+    if (id == null) {
+      // Name a new group in a second step. If that fails, the unnamed group
+      // holds the site's tabs and the next pass adopts and renames it.
+      if (!await run(async () => { id = await chrome.tabs.group({ tabIds: outside, createProperties: { windowId } }); })) continue;
+      result.createdGroups++;
+      result.movedTabs += outside.length;
+      await run(() => chrome.tabGroups.update(id, { title: site.title, color: site.route.color }));
+    } else {
+      if (outside.length && await run(() => chrome.tabs.group({ tabIds: outside, groupId: id }))) result.movedTabs += outside.length;
+      if (site.target.title !== site.title && await run(() => chrome.tabGroups.update(id, { title: site.title }))) result.renamedGroups++;
+      if (outside.length && site.target.collapsed) await run(() => chrome.tabGroups.update(id, { collapsed: false }));
+    }
+    if (outside.length) await touchGroup(id);
+  }
+  if (await sortWindowGroups(windowId, run)) result.sortedWindows++;
+}
+
+// Native group moves keep each group's tab order, active tab and collapse state.
+async function sortWindowGroups(windowId, run) {
+  const [groups, tabs] = await Promise.all([chrome.tabGroups.query({ windowId }), chrome.tabs.query({ windowId })]);
+  const start = group => Math.min(...tabs.filter(t => t.groupId === group.id).map(t => t.index));
+  const current = groups.filter(g => Number.isFinite(start(g))).sort((a, b) => start(a) - start(b));
+  const sorted = [...current].sort((a, b) => compareTitles(a.title || "", b.title || ""));
+  if (current.every((g, i) => g.id === sorted[i].id)) return false;
+  for (const group of sorted) if (!await run(() => chrome.tabGroups.move(group.id, { index: -1 }))) return false;
   return true;
 }
-async function sortGroupsInternal(windowId, settings, state) {
-  if (!settings.sortAlpha || state.manualOrder[windowId] || isPaused(state)) return;
-  const groups = await chrome.tabGroups.query({ windowId });
-  // Preserve user-owned groups and their positions. Sorting is opt-in by enabling
-  // management on all groups in a window, and stops after a manual group move.
-  if (groups.some(g => policyFor(state, g).mode !== "auto")) return;
-  const tabs = await chrome.tabs.query({ windowId });
-  const start = g => Math.min(...tabs.filter(t => t.groupId === g.id).map(t => t.index));
-  const current = [...groups].sort((a, b) => start(a) - start(b));
-  const sorted = [...groups].sort((a, b) => a.title.localeCompare(b.title));
-  if (current.every((g, i) => g.id === sorted[i].id)) return;
-  for (const group of sorted) {
-    const liveTabs = await chrome.tabs.query({ windowId });
-    if (Math.max(...liveTabs.filter(t => t.groupId === group.id).map(t => t.index)) === liveTabs.length - 1) continue;
-    expectedMoves.set(group.id, Date.now() + 5000);
-    try { await chrome.tabGroups.move(group.id, { index: -1 }); }
-    catch (err) { expectedMoves.delete(group.id); throw err; }
-  }
-}
-async function organizeTab(tabId) {
-  if (restoring) return;
-  const state = await loadState();
-  const settings = await getSettings();
-  if (isPaused(state) || !settings.autoGroup) return;
-  let tab;
-  try { tab = await chrome.tabs.get(tabId); } catch { return; }
-  const revision = interactionRevision;
-  const before = await layout(tab.windowId);
-  const policies = structuredClone(state.groups);
-  if (revision !== interactionRevision) return;
-  const changed = await groupTabInternal(tab, settings, state);
-  if (changed) {
-    if (revision === interactionRevision) await sortGroupsInternal(tab.windowId, settings, state);
-    const after = await layout(tab.windowId);
-    state.undo = { label: "Undo last organization", before, after, policies };
-  }
-  await saveState(state);
-}
-async function sortGroups(windowId) {
-  if (windowId !== null && (!Number.isInteger(windowId) || windowId < 0)) throw Error("Choose a valid window scope.");
-  const revision = interactionRevision;
-  const query = windowId === null ? {} : { windowId };
-  const [groups, tabs, state] = await Promise.all([chrome.tabGroups.query(query), chrome.tabs.query(query), loadState()]);
-  const windows = new Map();
-  for (const group of groups) {
-    const members = tabs.filter(t => t.groupId === group.id);
-    if (!members.length || members.some(t => t.incognito || t.pinned || t.windowId !== group.windowId)) continue;
-    if (!windows.has(group.windowId)) windows.set(group.windowId, []);
-    windows.get(group.windowId).push(group);
-  }
-  const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
-  const compare = (a, b) => {
-    const first = (a.title || "").trim(), second = (b.title || "").trim();
-    return Number(!first) - Number(!second) || collator.compare(first, second);
-  };
-  // Ignore positions that our own moves change, but detect native edits to
-  // names, membership or window contents before issuing each group move.
-  const signature = (entries, members) => JSON.stringify([
-    [...entries].sort((a, b) => a.id - b.id).map(g => [g.id, g.title || ""]),
-    [...members].sort((a, b) => a.id - b.id).map(t => [t.id, t.groupId, !!t.pinned, !!t.incognito])]);
-  const result = { sortedWindows: 0, movedGroups: 0, skippedWindows: 0, failures: [] };
-  for (const [id, entries] of windows) {
-    const windowTabs = tabs.filter(t => t.windowId === id);
-    const start = group => Math.min(...windowTabs.filter(t => t.groupId === group.id).map(t => t.index));
-    const current = [...entries].sort((a, b) => start(a) - start(b));
-    // Stable sorting retains the existing order of duplicate/equivalent names.
-    const sorted = [...current].sort(compare);
-    if (current.every((g, i) => g.id === sorted[i].id)) continue;
-    const expected = signature(groups.filter(g => g.windowId === id), windowTabs);
-    state.manualOrder[id] = true;
-    state.undo = null;
-    await saveState(state);
-    let completed = true;
-    for (const group of sorted) {
-      const [liveGroups, liveTabs] = await Promise.all([chrome.tabGroups.query({ windowId: id }), chrome.tabs.query({ windowId: id })]);
-      if (revision !== interactionRevision || signature(liveGroups, liveTabs) !== expected) {
-        result.skippedWindows++; completed = false; break;
-      }
-      const members = liveTabs.filter(t => t.groupId === group.id);
-      if (Math.max(...members.map(t => t.index)) === liveTabs.length - 1) continue;
-      // Use native group moves so member order, active tabs and collapse state
-      // are retained. No tab is regrouped or transferred to another window.
-      expectedMoves.set(group.id, Date.now() + 5000);
-      try { await chrome.tabGroups.move(group.id, { index: -1 }); result.movedGroups++; }
-      catch (err) {
-        expectedMoves.delete(group.id); result.failures.push(err.message); completed = false; break;
-      }
-    }
-    if (completed) result.sortedWindows++;
-  }
-  result.partial = result.skippedWindows > 0 || result.failures.length > 0;
-  result.message = (result.sortedWindows ? `Sorted groups A–Z in ${result.sortedWindows} window(s).`
-    : result.partial ? "Group sorting was interrupted." : "Groups are already in alphabetical order in the selected window scope.") +
-    (result.skippedWindows ? ` ${result.skippedWindows} changed window(s) skipped; review and try again.` : "") +
-    (result.failures.length ? ` ${result.failures.length} operation(s) failed.\n${result.failures.join("\n")}` : "");
+
+// windowIds: a Set of window IDs, or null for every normal window. Without
+// force, nothing changes while automatic grouping is off or paused.
+async function reconcileWindows(windowIds = null, { force = false } = {}) {
+  const [settings, state] = await Promise.all([getSettings(), loadState()]);
+  const result = { checkedTabs: 0, movedTabs: 0, ungroupedTabs: 0, createdGroups: 0, renamedGroups: 0, sortedWindows: 0,
+    failures: [], dragging: false, draggedWindows: [] };
+  if (restoring || (!force && (!settings.autoGroup || isPaused(state)))) return result;
+  const windows = (await chrome.windows.getAll({ populate: false, windowTypes: ["normal"] }))
+    .filter(win => !win.incognito && win.type === "normal" && (!windowIds || windowIds.has(win.id)));
+  for (const win of windows) await reconcileWindow(win.id, settings, result);
+  if (result.dragging) retryAfterDrag(result.draggedWindows);
+  else dragRetries = 0;
   return result;
 }
-async function undoOrganization() {
-  const state = await loadState();
-  const undo = state.undo;
-  if (!undo) throw Error("There is no automatic organization to undo.");
-  if (!sameLayout(await layout(undo.after.windowId), undo.after)) {
-    state.undo = null; await saveState(state);
-    throw Error("This window changed after organization. Undo is no longer available.");
+
+async function organizeAllTabs() {
+  if (restoring || (await chrome.storage.session.get("restoreInProgress")).restoreInProgress) {
+    throw Error("Wait for snapshot restoration to finish before organizing tabs.");
   }
-  const groupMap = new Map();
-  for (const group of undo.before.groups) {
-    const ids = undo.before.tabs.filter(t => t.groupId === group.id).map(t => t.id);
-    if (!ids.length) continue;
-    const exists = await chrome.tabGroups.get(group.id).catch(() => null);
-    const newId = await assignGroup(ids, exists?.id);
-    groupMap.set(group.id, newId);
-    await chrome.tabGroups.update(newId, { title: group.title, color: group.color, collapsed: false });
-    state.groups[newId] = { mode: "manual", routeKey: null, keepExpanded: !!undo.policies?.[group.id]?.keepExpanded, title: group.title, color: group.color };
-  }
-  for (const tab of undo.before.tabs) if (tab.groupId < 0 && !tab.pinned) { await ungroupTabs(tab.id); state.tabOverrides[tab.id] = "manual"; }
-  const movedGroups = new Set();
-  for (const tab of undo.before.tabs) {
-    if (tab.groupId < 0) await chrome.tabs.move(tab.id, { index: tab.index });
-    else if (!movedGroups.has(tab.groupId)) {
-      movedGroups.add(tab.groupId);
-      const groupId = groupMap.get(tab.groupId);
-      expectedMoves.set(groupId, Date.now() + 5000);
-      await chrome.tabGroups.move(groupId, { index: tab.index });
-    }
-  }
-  // Once groups occupy their original slots, restore order only within them.
-  for (const tab of undo.before.tabs) if (tab.groupId >= 0) await chrome.tabs.move(tab.id, { index: tab.index });
-  for (const group of undo.before.groups) if (groupMap.has(group.id)) await chrome.tabGroups.update(groupMap.get(group.id), { collapsed: group.collapsed });
-  state.manualOrder[undo.before.windowId] = true;
-  state.undo = null;
-  await saveState(state);
-  return { message: "Organization undone. Your arrangement is protected." };
+  // The explicit command runs even while automatic grouping is off or paused.
+  const result = await reconcileWindows(null, { force: true });
+  await refreshBadge();
+  const changes = [
+    result.movedTabs && `moved ${result.movedTabs} tab(s)`,
+    result.createdGroups && `created ${result.createdGroups} group(s)`,
+    result.renamedGroups && `renamed ${result.renamedGroups} group(s)`,
+    result.ungroupedTabs && `ungrouped ${result.ungroupedTabs} tab(s)`,
+    result.sortedWindows && `sorted groups A–Z in ${result.sortedWindows} window(s)`].filter(Boolean);
+  result.partial = result.dragging || result.failures.length > 0;
+  result.message = `Checked ${result.checkedTabs} tab(s) across all windows. ` +
+    (changes.length ? `${changes.join(", ").replace(/^./, c => c.toUpperCase())}.` : "Everything is already organized.") +
+    (result.dragging ? " A tab was being dragged; TabFolio will finish when you let go." : "") +
+    (result.failures.length ? ` ${result.failures.length} failure(s): ${result.failures.join("; ")}` : "");
+  // The panel shows this result directly; it is not a stored notice.
+  return result;
 }
-async function setGroupPolicy(groupId, patch) {
+
+async function setKeepExpanded(groupId, keep) {
   const group = await chrome.tabGroups.get(groupId);
+  if (!group.title?.trim()) throw Error("Only named groups can stay expanded.");
   const state = await loadState();
-  const policy = policyFor(state, group);
-  policy.matchPending = false;
-  if (typeof patch.keepExpanded === "boolean") {
-    policy.keepExpanded = patch.keepExpanded;
-    if (patch.keepExpanded) await chrome.tabGroups.update(groupId, { collapsed: false });
-    await touchGroup(groupId);
-  }
-  if (["auto", "manual"].includes(patch.mode)) {
-    policy.mode = patch.mode;
-    if (patch.mode === "auto") {
-      const settings = await getSettings();
-      const tabs = await chrome.tabs.query({ groupId });
-      const keys = new Set(tabs.map(t => TF.route(t.url, settings)?.key).filter(Boolean));
-      policy.routeKey = keys.size === 1 ? [...keys][0] : null;
-      for (const tab of tabs) state.tabOverrides[tab.id] = "auto";
-    }
+  state.keepExpanded = state.keepExpanded.filter(title => title !== group.title);
+  if (keep) {
+    state.keepExpanded.push(group.title);
+    await chrome.tabGroups.update(groupId, { collapsed: false });
   }
   await saveState(state);
-  return { message: patch.mode ? policy.mode === "auto" ? "Automatic management enabled." : "Your group arrangement is protected."
-    : policy.keepExpanded ? "This group will stay expanded." : "This group can collapse after the idle delay." };
+  await touchGroup(groupId);
+  return { message: keep ? "This group will stay expanded." : "This group can collapse after the idle delay." };
 }
-async function moveTab(tabId, targetGroupId, windowId) {
-  const tab = await chrome.tabs.get(tabId);
-  if (tab.pinned) throw Error("Unpin this tab in Chrome before moving it to a group.");
-  const state = await loadState();
-  if (targetGroupId >= 0) {
-    const target = await chrome.tabGroups.get(targetGroupId);
-    if (tab.windowId !== target.windowId) await chrome.tabs.move(tabId, { windowId: target.windowId, index: -1 });
-    await assignGroup(tabId, target.id);
-    Object.assign(policyFor(state, target), { mode: "manual", matchPending: false });
-    await chrome.tabGroups.update(target.id, { collapsed: false });
-  } else {
-    await ungroupTabs(tabId);
-    if (Number.isInteger(windowId) && windowId !== tab.windowId) await chrome.tabs.move(tabId, { windowId, index: -1 });
-  }
-  state.tabOverrides[tabId] = "manual";
-  state.undo = null;
-  await saveState(state);
-  return { message: "Tab moved. Your choice is protected." };
-}
-async function mergeSameNameGroups(windowId) {
-  // null explicitly selects all windows. Never interpret a missing/invalid ID
-  // as permission to rearrange every window.
-  if (windowId !== null && (!Number.isInteger(windowId) || windowId < 0)) throw Error("Choose a valid window scope.");
-  const query = windowId === null ? {} : { windowId };
-  const [groups, tabs] = await Promise.all([chrome.tabGroups.query(query), chrome.tabs.query(query)]);
-  const buckets = new Map();
-  const tabGroups = new Map();
-  for (const tab of [...tabs].sort((a, b) => a.index - b.index)) {
-    if (!tabGroups.has(tab.groupId)) tabGroups.set(tab.groupId, []);
-    tabGroups.get(tab.groupId).push(tab);
-  }
-  const members = group => tabGroups.get(group.id) || [];
-  for (const group of groups.sort((a, b) => (members(a)[0]?.index ?? Infinity) - (members(b)[0]?.index ?? Infinity))) {
-    const entries = members(group);
-    if (!group.title?.trim() || !entries.length || entries.some(t => t.incognito || t.pinned || t.windowId !== group.windowId)) continue;
-    // A Map and tuple key keep arbitrary group titles inert and windows separate.
-    const key = JSON.stringify([group.windowId, group.title]);
-    if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push(group);
-  }
-  const sets = [...buckets.values()].filter(entries => entries.length > 1);
-  const result = { mergedGroups: 0, mergedSets: 0, movedTabs: 0, skippedGroups: 0, failures: [] };
-  if (!sets.length) return { ...result, partial: false, message: "No groups with identical non-empty names in the selected window scope." };
-  const state = await loadState();
-  const revision = interactionRevision;
-  for (const [originalTarget, ...sources] of sets) {
-    let mergedSet = false;
-    for (const source of sources) {
-      const [target, liveSource, targetTabs, sourceTabs] = await Promise.all([
-        chrome.tabGroups.get(originalTarget.id).catch(() => null), chrome.tabGroups.get(source.id).catch(() => null),
-        chrome.tabs.query({ groupId: originalTarget.id }), chrome.tabs.query({ groupId: source.id })]);
-      // Native Chrome edits can occur outside our queue. Recheck before each
-      // source group so a renamed, moved, closed or private group is never swept in.
-      if (revision !== interactionRevision || !target || !liveSource || target.title !== originalTarget.title || liveSource.title !== originalTarget.title ||
-        target.windowId !== originalTarget.windowId || liveSource.windowId !== target.windowId || !targetTabs.length || !sourceTabs.length ||
-        [...targetTabs, ...sourceTabs].some(t => t.incognito || t.pinned || t.windowId !== target.windowId)) {
-        result.skippedGroups++; continue;
-      }
-      targetTabs.sort((a, b) => a.index - b.index); sourceTabs.sort((a, b) => a.index - b.index);
-      const keepExpanded = !!(policyFor(state, target).keepExpanded || policyFor(state, liveSource).keepExpanded);
-      const collapsed = target.collapsed && liveSource.collapsed && !keepExpanded && ![...targetTabs, ...sourceTabs].some(t => t.active);
-      for (const group of [target, liveSource]) Object.assign(policyFor(state, group), { mode: "manual", routeKey: null,
-        matchPending: false, title: group.title, color: group.color });
-      state.groups[target.id].keepExpanded = keepExpanded;
-      for (const tab of [...targetTabs, ...sourceTabs]) state.tabOverrides[tab.id] = "manual";
-      state.manualOrder[target.windowId] = true;
-      state.undo = null;
-      // Protect the participating tabs before native mutations, including if
-      // the worker stops or Chrome refuses an edit while a tab is being dragged.
-      await saveState(state);
-      try {
-        // Expand before grouping so an active source tab is never put in a
-        // hidden group. Revalidate after this asynchronous native edit too.
-        await chrome.tabGroups.update(target.id, { collapsed: false });
-        const [checkedTarget, checkedSource, checkedTabs] = await Promise.all([
-          chrome.tabGroups.get(target.id).catch(() => null), chrome.tabGroups.get(source.id).catch(() => null),
-          chrome.tabs.query({ windowId: target.windowId })]);
-        if (revision !== interactionRevision || checkedTarget?.title !== target.title || checkedSource?.title !== target.title ||
-          checkedTarget?.windowId !== target.windowId || checkedSource?.windowId !== target.windowId ||
-          [...targetTabs, ...sourceTabs].some(tab => !checkedTabs.some(live => live.id === tab.id && live.groupId === tab.groupId &&
-            live.index === tab.index && !live.pinned && !live.incognito)) ||
-          checkedTabs.filter(t => t.groupId === target.id || t.groupId === source.id).length !== targetTabs.length + sourceTabs.length) {
-          result.skippedGroups++; continue;
-        }
-        await assignGroup(sourceTabs.map(t => t.id), target.id);
-        const ordered = [...targetTabs, ...sourceTabs];
-        const start = Math.min(...(await chrome.tabs.query({ groupId: target.id })).map(t => t.index));
-        for (const [offset, tab] of ordered.entries()) {
-          const live = await chrome.tabs.get(tab.id);
-          if (revision !== interactionRevision || live.groupId !== target.id || live.windowId !== target.windowId || live.pinned || live.incognito)
-            throw Error("The workspace changed during merging. Review the remaining groups and try again.");
-          if (live.index !== start + offset) await chrome.tabs.move(live.id, { index: start + offset });
-        }
-        const active = (await chrome.tabs.query({ groupId: target.id })).some(t => t.active);
-        await chrome.tabGroups.update(target.id, { collapsed: collapsed && !active });
-        await touchGroup(target.id);
-      } catch (err) { result.failures.push(err.message); }
-      // Report actual membership even if a later ordering/state update failed.
-      const liveTabs = await chrome.tabs.query({ windowId: target.windowId });
-      const moved = sourceTabs.filter(t => liveTabs.some(live => live.id === t.id && live.groupId === target.id));
-      result.movedTabs += moved.length;
-      if (moved.length === sourceTabs.length && !liveTabs.some(t => t.groupId === source.id)) { result.mergedGroups++; mergedSet = true; }
-      await saveState(state);
-    }
-    if (mergedSet) result.mergedSets++;
-  }
-  result.partial = result.skippedGroups > 0 || result.failures.length > 0;
-  result.message = `Merged ${result.mergedGroups} extra group(s) into ${result.mergedSets} group(s), moving ${result.movedTabs} tab(s).` +
-    (result.mergedGroups ? " Merged arrangements are protected." : "") +
-    (result.skippedGroups ? ` ${result.skippedGroups} changed group(s) skipped; review and try again.` : "") +
-    (result.failures.length ? ` ${result.failures.length} operation(s) failed.\n${result.failures.join("\n")}` : "");
-  return result;
-}
+
 async function closeDuplicates(selection) {
   if (!Array.isArray(selection) || !selection.length) throw Error("Choose duplicate tabs to close first.");
   const all = await chrome.tabs.query({});
@@ -448,7 +244,7 @@ async function closeDuplicates(selection) {
   for (const item of selection) {
     const live = await chrome.tabs.get(item.id).catch(() => null);
     const copies = await chrome.tabs.query({});
-    if (!live || live.active || live.pinned || live.audible || TF.duplicateKey(live.pendingUrl || live.url) !== TF.duplicateKey(item.url) ||
+    if (!live || live.active || live.pinned || live.audible || live.incognito || TF.duplicateKey(live.pendingUrl || live.url) !== TF.duplicateKey(item.url) ||
       !copies.some(t => !selected.has(t.id) && !t.incognito && TF.duplicateKey(t.pendingUrl || t.url) === TF.duplicateKey(item.url))) continue;
     try { await chrome.tabs.remove(item.id); closed++; } catch { /* report actual count */ }
   }

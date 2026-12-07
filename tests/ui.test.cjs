@@ -55,9 +55,35 @@ test('panel group controls persist Keep expanded and a timed pause',async()=>{
   const p=await page('panel');
   p.document.querySelector('.group-options').setAttribute('open','');
   const keep=p.document.querySelector('.group-options input[type=checkbox]'); keep.focus();keep.checked=true; await p.fire(keep,'change');
-  assert.equal(p.b.session.automationState.groups[10].keepExpanded,true);
+  assert.deepEqual(p.b.local.keepExpanded,['one']);
   assert.equal(p.document.activeElement,p.document.querySelector('.group-options input[type=checkbox]'));
   p.$('pause').value='30'; await p.fire(p.$('pause'),'change'); assert.match(p.$('automationStatus').textContent,/Paused/);
+});
+test('a stored background notice is shown once, never replaces action results, and can be dismissed',async()=>{
+  const p=await page('panel');
+  await p.b.chrome.storage.session.set({lastError:{id:'n1',message:'Snapshot failed'}});await p.render();
+  assert.match(p.$('status').textContent,/Snapshot failed/);assert.equal(p.$('status').classList.contains('error'),true);
+  assert.ok(p.$('dismissNotice'));
+  // An action's own result stays visible after the refresh that follows it.
+  const keep=p.document.querySelector('.group-options input[type=checkbox]');keep.checked=true;await p.fire(keep,'change');
+  assert.match(p.$('status').textContent,/This group will stay expanded/);assert.equal(p.$('status').classList.contains('error'),false);
+  await p.render();assert.match(p.$('status').textContent,/This group will stay expanded/);
+  // Dismissing removes the stored notice.
+  await p.b.chrome.storage.session.set({lastError:{id:'n2',message:'Grouping failed'}});await p.render();
+  assert.match(p.$('status').textContent,/Grouping failed/);
+  await p.fire(p.$('dismissNotice'),'click');
+  assert.equal(p.b.session.lastError,undefined);assert.equal(p.$('status').hidden,true);
+  await p.render();assert.equal(p.$('status').hidden,true);
+});
+test('a notice dismissed elsewhere disappears, and a stale dismissal keeps a newer notice',async()=>{
+  const p=await page('panel');
+  await p.b.chrome.storage.session.set({lastError:{id:'n1',message:'First'}});await p.render();
+  await p.b.request('dismissError',{id:'n1'});await p.render();
+  assert.equal(p.$('status').hidden,true);
+  await p.b.chrome.storage.session.set({lastError:{id:'n2',message:'Second'}});
+  await p.b.request('dismissError',{id:'n1'});
+  assert.equal(p.b.session.lastError.id,'n2');
+  await p.render();assert.match(p.$('status').textContent,/Second/);
 });
 test('duplicate review starts unselected and protects active copies',async()=>{
   const p=await page('panel',{autoGroup:false});
@@ -68,62 +94,91 @@ test('duplicate review starts unselected and protects active copies',async()=>{
   await p.fire(p.$('closeSelected'),'click');assert.ok(p.document.querySelector('dialog[open]'));assert.equal(p.b.tabs.size,4);
   await p.fire(p.button('Close tabs'),'click');assert.equal(p.b.tabs.size,3);assert.match(p.$('status').textContent,/Closed 1/);
 });
-test('group rename uses a labeled dialog and keeps user text inert',async()=>{
-  const p=await page('panel');await p.fire(p.button('Rename'),'click');
-  const input=p.document.querySelector('dialog input');input.value='<img src=x onerror=alert(1)>';
-  await p.fire(p.document.querySelector('dialog form'),'submit');assert.equal(p.b.groups.get(10).title,input.value);
-  assert.equal(p.document.querySelectorAll('.group-title img').length,0);assert.ok(!p.document.querySelector('dialog'));
-});
 test('settings save updates real worker settings and persists the custom delay',async()=>{
   const p=await page('settings');assert.equal(Number(p.$('autoCollapseDelay').value),10);
   p.$('autoCollapseDelay').value='17';p.$('excludedDomains').value='https://example.com/path\nlocalhost';
   await p.fire(p.$('settingsForm'),'submit');assert.equal(p.b.settings.autoCollapseDelay,17);assert.deepEqual(p.b.settings.excludedDomains,['example.com','localhost']);assert.match(p.$('status').textContent,/saved/);
 });
-test('panel merge button uses window scope even when search hides matching groups',async()=>{
+test('Organize now is hidden while automation runs and offered while paused or off',async()=>{
+  const p=await page('panel');
+  assert.equal(p.$('organizeAllTabs'),null);assert.equal(p.$('organizeNow').hidden,true);
+  assert.match(p.$('automationStatus').textContent,/Automation active/);
+  p.$('pause').value='30';await p.fire(p.$('pause'),'change');assert.equal(p.$('organizeNow').hidden,false);
+  p.$('pause').value='0';await p.fire(p.$('pause'),'change');assert.equal(p.$('organizeNow').hidden,true);
+  const off=await page('panel',{autoGroup:false});
+  assert.match(off.$('automationStatus').textContent,/Automatic grouping is off/);assert.equal(off.$('organizeNow').hidden,false);
+});
+test('Organize now checks every window regardless of panel scope and search, without changing settings',async()=>{
   const p=await page('panel',{autoGroup:false});
-  await p.b.chrome.tabGroups.update(20,{title:'one'});await p.settle();await p.render();
+  const article='https://magazine.sebastianraschka.com/p/building-reasoning-models';
+  await p.b.chrome.tabGroups.update(10,{title:'google'});
+  await p.b.chrome.tabs.update(1,{url:article});
+  await p.b.chrome.tabs.update(3,{url:'https://github.com/current'});
+  const win=await p.b.chrome.windows.create({url:'https://github.com/elsewhere',focused:false});await p.settle();
   p.$('search').value='not-visible';await p.fire(p.$('search'),'input');
-  assert.equal(p.$('mergeGroups').disabled,false);
-  await p.fire(p.$('mergeGroups'),'click');
-  assert.equal(p.b.groups.has(20),false);assert.equal(p.b.tabs.get(2).groupId,10);assert.equal(p.b.tabs.size,3);
-  assert.match(p.$('status').textContent,/Merged 1 extra group/);assert.equal(p.$('mergeGroups').disabled,false);
-  await p.fire(p.$('mergeGroups'),'click');assert.match(p.$('status').textContent,/No groups/);
+  const send=p.b.chrome.runtime.sendMessage;let request;
+  p.b.chrome.runtime.sendMessage=async message=>{if(message.action==='organizeAllTabs')request=message;return send(message);};
+  await p.fire(p.$('organizeNow'),'click');
+  assert.deepEqual(Object.keys(request),['action']);
+  const current=p.b.tabs.get(3),other=p.b.tabs.get(win.tabs[0].id);
+  assert.equal(p.b.groups.get(current.groupId).title,'github');assert.equal(p.b.groups.get(other.groupId).title,'github');
+  assert.notEqual(current.groupId,other.groupId);assert.equal(other.windowId,win.id);
+  assert.equal(p.b.groups.get(p.b.tabs.get(1).groupId).title,'sebastianraschka');
+  assert.equal(p.b.settings.autoGroup,false);assert.match(p.$('status').textContent,/Checked/);
+  assert.equal(p.$('organizeNow').hidden,false);assert.equal(p.$('organizeNow').disabled,false);
 });
-test('panel merge supports all windows and renders failures as inert text',async()=>{
-  const p=await page('panel',{autoGroup:false});
-  p.b.windows.set(2,{id:2,focused:false,incognito:false,type:'normal'});
-  p.b.tabs.get(1).windowId=2;p.b.tabs.get(2).windowId=2;
-  p.b.groups.get(10).windowId=2;p.b.groups.get(20).windowId=2;p.b.groups.get(20).title='one';
-  await p.render();await p.fire(p.$('mergeGroups'),'click');assert.ok(p.b.groups.has(20));
-  p.$('scope').value='all';await p.fire(p.$('scope'),'change');
-  assert.match(p.$('mergeGroups').title,/within each window/);
-  p.b.chrome.tabs.group=async()=>{throw Error('<img src=x onerror=alert(1)>');};
-  await p.fire(p.$('mergeGroups'),'click');assert.ok(p.$('status').classList.contains('error'));
-  assert.match(p.$('status').textContent,/<img src=x/);assert.equal(p.$('status').querySelector('img'),null);
-  assert.equal(p.$('mergeGroups').disabled,false);assert.equal(p.b.tabs.size,3);
+test('Organize now blocks repeated clicks while pending and recovers from partial and failed results',async()=>{
+  const p=await page('panel',{autoGroup:false});const send=p.b.chrome.runtime.sendMessage;
+  let finish,calls=0;
+  p.b.chrome.runtime.sendMessage=async message=>{
+    if(message.action==='organizeAllTabs'){calls++;return new Promise(resolve=>{finish=resolve;});}
+    return send(message);
+  };
+  await p.fire(p.$('organizeNow'),'click');
+  assert.equal(p.$('organizeNow').disabled,true);
+  assert.equal(p.$('organizeNow').textContent,'Organizing…');assert.equal(p.$('organizeNow').getAttribute('aria-busy'),'true');
+  await p.fire(p.$('organizeNow'),'click');assert.equal(calls,1);
+  finish({success:true,partial:true,message:'Moved 1 tab. <img src=x onerror=alert(1)> failed.'});await p.settle();
+  assert.equal(p.$('status').classList.contains('error'),true);assert.equal(p.$('status').querySelector('img'),null);
+  assert.equal(p.$('organizeNow').textContent,'Organize now');assert.equal(p.$('organizeNow').getAttribute('aria-busy'),'false');
+  assert.equal(p.$('organizeNow').disabled,false);
+  await p.fire(p.$('organizeNow'),'click');finish({success:false,error:'<img src=x onerror=alert(1)> unavailable'});await p.settle();
+  assert.match(p.$('status').textContent,/unavailable/);assert.equal(p.$('status').querySelector('img'),null);
+  assert.equal(p.$('organizeNow').disabled,false);
 });
-test('Sort Groups is beside Merge and sorts the selected scope regardless of search',async()=>{
-  const p=await page('panel',{autoGroup:false,sortAlpha:false});
-  assert.equal(p.$('mergeGroups').nextElementSibling,p.$('sortGroups'));assert.equal(p.$('sortGroups').textContent,'Sort Groups');
-  assert.equal(p.$('sortGroups').disabled,false);
-  p.b.groups.get(10).title='Zebra';p.b.groups.get(20).title='Apple';
-  p.$('search').value='not-visible';await p.fire(p.$('search'),'input');
-  await p.fire(p.$('sortGroups'),'click');
-  assert.ok(p.b.tabs.get(2).index<p.b.tabs.get(1).index);assert.match(p.$('status').textContent,/Sorted groups A–Z/);
-  assert.equal(p.$('sortGroups').disabled,false);assert.equal(p.$('mergeGroups').disabled,false);
-  await p.fire(p.$('sortGroups'),'click');assert.match(p.$('status').textContent,/already in alphabetical order/);
+test('Organize now is disabled during restoration',async()=>{
+  const p=await page('panel',{autoGroup:false});await p.b.chrome.storage.session.set({restoreInProgress:true});await p.render();
+  assert.equal(p.$('organizeNow').disabled,true);
+  let calls=0;const send=p.b.chrome.runtime.sendMessage;
+  p.b.chrome.runtime.sendMessage=async message=>{if(message.action==='organizeAllTabs')calls++;return send(message);};
+  await p.fire(p.$('organizeNow'),'click');assert.equal(calls,0);
+  await p.b.chrome.storage.session.set({restoreInProgress:false});await p.render();assert.equal(p.$('organizeNow').disabled,false);
 });
-test('panel sort honors All windows and recovers from inert API failure text',async()=>{
-  const p=await page('panel',{autoGroup:false});
-  p.b.windows.set(2,{id:2,focused:false,incognito:false,type:'normal'});
-  p.b.tabs.get(1).windowId=2;p.b.tabs.get(2).windowId=2;
-  p.b.groups.get(10).windowId=2;p.b.groups.get(20).windowId=2;p.b.groups.get(10).title='Zebra';p.b.groups.get(20).title='Apple';
-  await p.render();await p.fire(p.$('sortGroups'),'click');assert.equal(p.b.tabs.get(1).index,0);
-  p.$('scope').value='all';await p.fire(p.$('scope'),'change');assert.match(p.$('sortGroups').title,/within each window/);
-  const move=p.b.chrome.tabGroups.move;p.b.chrome.tabGroups.move=async()=>{throw Error('<img src=x onerror=alert(1)>');};
-  await p.fire(p.$('sortGroups'),'click');assert.ok(p.$('status').classList.contains('error'));assert.equal(p.$('status').querySelector('img'),null);
-  assert.equal(p.$('sortGroups').disabled,false);assert.equal(p.$('mergeGroups').disabled,false);
-  p.b.chrome.tabGroups.move=move;await p.fire(p.$('sortGroups'),'click');assert.ok(p.b.tabs.get(2).index<p.b.tabs.get(1).index);assert.equal(p.b.tabs.size,3);
+test('Settings saves, reloads and validates your groups, and no longer has an Organize button',async()=>{
+  const p=await page('settings');assert.equal(p.$('organizeAllTabs'),null);
+  p.$('groupRules').value='Sprint: https://www.atlassian.net/x, github.com\n\n  Reading :arxiv.org';
+  await p.fire(p.$('settingsForm'),'submit');
+  assert.deepEqual(p.b.settings.groupRules,[{name:'Sprint',domains:['atlassian.net','github.com']},{name:'Reading',domains:['arxiv.org']}]);
+  assert.match(p.$('status').textContent,/saved/);
+  const again=await page('settings',{groupRules:p.b.settings.groupRules});
+  assert.equal(again.$('groupRules').value,'Sprint: atlassian.net, github.com\nReading: arxiv.org');
+  for(const [text,error] of [['no colon here',/Line 1: start with a group name/],['Sprint: not a domain',/Line 1: list valid domains/],
+    ['A: one.com\nB: one.com',/Line 2: one.com is already in "A"/],['A: one.com\na: two.com',/Line 2: "a" is already used/]]){
+    again.$('groupRules').value=text;await again.fire(again.$('settingsForm'),'submit');
+    assert.match(again.$('status').textContent,error);assert.equal(again.$('status').classList.contains('error'),true);
+  }
+  assert.deepEqual(again.b.settings.groupRules,p.b.settings.groupRules);
+});
+test('the panel offers no manual-ownership controls',async()=>{
+  const p=await page('panel');
+  for(const id of ['mergeGroups','sortGroups','undo'])assert.equal(p.$(id),null);
+  for(const text of ['Move','Rename'])assert.equal(p.button(text),undefined);
+  assert.equal(p.document.querySelector('.group-options select'),null);
+  assert.equal(p.document.querySelectorAll('.group-options input[type=checkbox]').length,2);
+});
+test('settings no longer offer a separate A–Z sorting switch',async()=>{
+  const p=await page('settings');assert.equal(p.$('sortAlpha'),null);
+  await p.fire(p.$('settingsForm'),'submit');assert.equal('sortAlpha' in p.b.settings,false);
 });
 test('snapshot manager can capture with scheduling off and preview/restore a group',async()=>{
   const p=await page('snapshots',{snapshotsEnabled:false});assert.match(p.$('snapshots').textContent,/first snapshot/);
@@ -131,6 +186,16 @@ test('snapshot manager can capture with scheduling off and preview/restore a gro
   const card=p.document.querySelector('.snapshot');card.open=true;await p.fire(card,'toggle');
   assert.ok(p.button('Restore group'));await p.fire(p.button('Restore group'),'click');assert.ok(p.document.querySelector('dialog[open]'));
   await p.fire(p.button('Restore'),'click');assert.equal(p.b.windows.size,2);assert.match(p.$('status').textContent,/Restored 1 of 1/);
+});
+test('snapshot manager loads around an unreadable saved snapshot and offers to export or delete it',async()=>{
+  const p=await page('snapshots');
+  p.b.local.snapshots=[{name:'old',timestamp:1,groups:'not a list'},{version:2,id:'ok',timestamp:2,windows:[{groups:[],tabs:[{url:'https://ok.com/'}]}]}];
+  await p.render();
+  assert.match(p.$('snapshotCount').textContent,/1 saved/);assert.equal(p.$('unreadable').hidden,false);
+  assert.match(p.$('unreadableText').textContent,/1 saved snapshot\(s\) could not be read/);
+  assert.equal(p.b.local.snapshotQuarantine.length,1);
+  await p.fire(p.$('deleteUnreadable'),'click');await p.fire(p.button('Delete unreadable'),'click');
+  assert.equal(p.b.local.snapshotQuarantine,undefined);assert.equal(p.$('unreadable').hidden,true);assert.equal(p.b.local.snapshots.length,1);
 });
 test('snapshot deletion requires confirmation and cancel preserves the backup',async()=>{
   const p=await page('snapshots');await p.fire(p.$('capture'),'click');const card=p.document.querySelector('.snapshot');card.open=true;await p.fire(card,'toggle');

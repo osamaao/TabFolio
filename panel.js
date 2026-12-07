@@ -1,6 +1,9 @@
 let model, currentWindowId, view = "tabs", refreshTimer;
 let refreshGeneration = 0;
-let groupToolBusy = false;
+let organizing = false;
+// The stored background notice this panel has already shown. A notice is shown
+// once, so refreshing never replaces the result of the action just taken.
+let shownNoticeId = null;
 const selected = new Map();
 const $ = id => document.getElementById(id);
 
@@ -10,9 +13,21 @@ async function refresh() {
     const next = await UI.send("getModel");
     if (generation !== refreshGeneration) return;
     model = next;
-    if (model.lastError) UI.status(model.lastError, true);
+    showNotice(model.lastError);
     render();
   } catch (err) { UI.status(err.message, true); }
+}
+function showNotice(notice) {
+  const status = $("status");
+  // Dismissed elsewhere, such as in another window's panel: hide it here too.
+  if (!notice) { if (status.dataset.noticeId) UI.status(""); shownNoticeId = null; return; }
+  if (notice.id === shownNoticeId) return;
+  shownNoticeId = notice.id;
+  UI.status(notice.message, true);
+  status.dataset.noticeId = notice.id;
+  const dismiss = UI.button("Dismiss", async () => { await UI.send("dismissError", { id: notice.id }); if (status.dataset.noticeId === notice.id) UI.status(""); }, "quiet small");
+  dismiss.id = "dismissNotice";
+  status.append(" ", dismiss);
 }
 function scheduleRefresh() { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 120); }
 function matches(tab) {
@@ -43,35 +58,23 @@ function tabRow(tab, duplicate = false) {
   const states = [UI.hostname(tab.url), tab.pinned && "Pinned", tab.audible && "Audio", tab.active && "Active", ($("scope").value === "all" || duplicate) && `Window ${tab.windowId}`].filter(Boolean);
   copy.append(UI.el("span", "tab-url", states.join(" · ")));
   focus.append(copy); row.append(focus);
-  if (!duplicate) {
-    const move = UI.button("Move", () => showMove(tab), "quiet small");
-    move.dataset.focusKey = `move-${tab.id}`;
-    move.setAttribute("aria-label", `Move ${tab.title || "tab"}`);
-    move.disabled = !!tab.pinned;
-    row.append(move);
-  }
   return row;
 }
 function groupOptions(group) {
   const options = UI.el("details", "group-options"); options.dataset.groupId = String(group.id);
   const summary = UI.el("summary", "", "Group options"); summary.dataset.focusKey = `options-${group.id}`;
   options.append(summary);
-  const policy = model.state.groups[group.id] || { mode: "manual" };
-  const mode = UI.el("select"); mode.setAttribute("aria-label", `Management for ${group.title}`);
-  mode.dataset.focusKey = `mode-${group.id}`;
-  for (const [value, label] of [["manual", "Keep my arrangement"], ["auto", "Manage automatically"]]) {
-    const option = UI.el("option", "", label); option.value = value; mode.append(option);
-  }
-  mode.value = policy.mode;
-  mode.addEventListener("change", async () => { try { await action("groupPolicy", { groupId: group.id, patch: { mode: mode.value } }); } catch (err) { UI.status(err.message, true); } });
-  const label = UI.el("label"), keep = UI.el("input"); keep.type = "checkbox"; keep.checked = !!policy.keepExpanded;
+  const label = UI.el("label"), keep = UI.el("input"); keep.type = "checkbox";
+  keep.checked = !!group.title && model.state.keepExpanded.includes(group.title);
+  keep.disabled = !group.title;
   keep.dataset.focusKey = `keep-${group.id}`;
-  keep.addEventListener("change", async () => { try { await action("groupPolicy", { groupId: group.id, patch: { keepExpanded: keep.checked } }); } catch (err) { UI.status(err.message, true); } });
+  keep.addEventListener("change", async () => { try { await action("keepExpanded", { groupId: group.id, keepExpanded: keep.checked }); } catch (err) { UI.status(err.message, true); } });
   label.append(keep, document.createTextNode("Keep expanded"));
   const buttons = UI.el("div", "row");
-  buttons.append(UI.button("Rename", () => showRename(group), "small"), UI.button(group.collapsed ? "Expand in Chrome" : "Collapse in Chrome", () => action("collapseGroup", { groupId: group.id, collapsed: !group.collapsed }), "small"));
-  [...buttons.children].forEach((button, index) => { button.dataset.focusKey = `group-action-${group.id}-${index}`; });
-  options.append(mode, label, buttons);
+  const toggle = UI.button(group.collapsed ? "Expand in Chrome" : "Collapse in Chrome", () => action("collapseGroup", { groupId: group.id, collapsed: !group.collapsed }), "small");
+  toggle.dataset.focusKey = `group-action-${group.id}`;
+  buttons.append(toggle);
+  options.append(label, buttons);
   return options;
 }
 function render() {
@@ -80,13 +83,14 @@ function render() {
   const focusKey = document.activeElement?.dataset.focusKey;
   const results = $("results"); results.replaceChildren();
   const paused = model.state.pauseUntil > Date.now();
-  $("automationStatus").textContent = paused ? `Paused · ${Math.ceil((model.state.pauseUntil - Date.now()) / 60000)} min left` : "Automation active";
+  $("automationStatus").textContent = !model.settings.autoGroup ? "Automatic grouping is off"
+    : paused ? `Paused · ${Math.ceil((model.state.pauseUntil - Date.now()) / 60000)} min left` : "Automation active";
   $("pause").value = "";
   $("pause").options[1].textContent = paused ? "Resume automation" : "Keep automation running";
-  $("undo").disabled = !model.state.undo;
-  $("mergeGroups").disabled = $("sortGroups").disabled = groupToolBusy || model.restoring;
-  $("mergeGroups").title = `Merge exact, non-empty group names ${$("scope").value === "all" ? "within each window" : "in this window"}, regardless of search. Keeps the first group's color and protects the merged arrangement.`;
-  $("sortGroups").title = `Sort groups A–Z ${$("scope").value === "all" ? "within each window" : "in this window"}, regardless of search. Unnamed groups come last.`;
+  // While automation runs, every window is already organized. Offer a one-off
+  // pass only when it is paused or off.
+  $("organizeNow").hidden = !paused && model.settings.autoGroup && !organizing;
+  $("organizeNow").disabled = organizing || model.restoring;
   $("tabsView").setAttribute("aria-pressed", String(view === "tabs"));
   $("duplicatesView").setAttribute("aria-pressed", String(view === "duplicates"));
   const scopedDupes = model.duplicates.filter(set => set.tabs.some(matches));
@@ -135,25 +139,6 @@ function render() {
 }
 function empty(title, description) { const el = UI.el("div", "empty"); el.append(UI.el("strong", "", title), UI.el("p", "", description)); $("results").append(el); }
 function updateSelection() { $("closeSelected").disabled = !selected.size; $("closeSelected").textContent = `Close selected duplicates${selected.size ? ` (${selected.size})` : ""}`; }
-function formDialog(title, label, input, submitLabel, submit) {
-  const dialog = UI.el("dialog"), form = UI.el("form");
-  const heading = UI.el("h2", "", title); heading.id = "edit-title"; dialog.setAttribute("aria-labelledby", heading.id);
-  const field = UI.el("label", "field", label); field.append(input);
-  const actions = UI.el("div", "actions"), save = UI.el("button", "primary", submitLabel); save.type = "submit";
-  actions.append(UI.button("Cancel", () => dialog.close()), save); form.append(heading, field, actions); dialog.append(form); document.body.append(dialog);
-  form.addEventListener("submit", async e => { e.preventDefault(); save.disabled = true; try { await submit(input.value); dialog.close(); } catch (err) { UI.status(err.message, true); dialog.close(); } });
-  dialog.addEventListener("close", () => dialog.remove()); dialog.showModal(); input.focus();
-}
-function showRename(group) { const input = UI.el("input"); input.value = group.title; input.required = true; input.maxLength = 100; formDialog("Name this group", "Group name", input, "Save name", title => action("renameGroup", { groupId: group.id, title })); }
-function showMove(tab) {
-  const select = UI.el("select");
-  if (tab.groupId < 0) { const option = UI.el("option", "", "Let TabFolio organize this tab"); option.value = "auto"; select.append(option); }
-  for (const [value, title] of [["-1", "Ungrouped · current window"], ...model.groups.map(g => [String(g.id), `${g.title || "Untitled"} · Window ${g.windowId}`])]) {
-    const option = UI.el("option", "", title); option.value = value; select.append(option);
-  }
-  select.value = String(tab.groupId);
-  formDialog("Move this tab", "Destination", select, "Move tab", groupId => groupId === "auto" ? action("manageTab", { tabId: tab.id }) : action("moveTab", { tabId: tab.id, groupId: Number(groupId) }));
-}
 $("search").addEventListener("input", render);
 $("scope").addEventListener("change", () => { selected.clear(); render(); });
 $("tabsView").addEventListener("click", () => { view = "tabs"; selected.clear(); render(); });
@@ -161,19 +146,24 @@ $("duplicatesView").addEventListener("click", () => { view = "duplicates"; rende
 $("settings").addEventListener("click", () => chrome.runtime.openOptionsPage());
 $("snapshots").addEventListener("click", e => { e.preventDefault(); UI.openPage("snapshots.html"); });
 $("pause").addEventListener("change", async () => { try { await action("pause", { minutes: Number($("pause").value) }); } catch (err) { UI.status(err.message, true); } });
-$("undo").addEventListener("click", async () => { try { await action("undo"); } catch (err) { UI.status(err.message, true); await refresh(); } });
 $("collapse").addEventListener("click", async () => { try { await action("collapseAll", { windowId: currentWindowId }); } catch (err) { UI.status(err.message, true); } });
-async function runGroupTool(name) {
-  if (groupToolBusy || !model || model.restoring) return;
-  groupToolBusy = true; $("mergeGroups").disabled = $("sortGroups").disabled = true;
+async function organizeNow() {
+  if (organizing || !model || model.restoring) return;
+  organizing = true; $("organizeNow").disabled = true;
+  $("organizeNow").textContent = "Organizing…";
+  $("organizeNow").setAttribute("aria-busy", "true");
   try {
-    const result = await UI.send(name, { windowId: $("scope").value === "all" ? null : currentWindowId });
+    const result = await UI.send("organizeAllTabs");
     UI.status(result.message, result.partial);
   } catch (err) { UI.status(err.message, true); }
-  finally { groupToolBusy = false; $("mergeGroups").disabled = $("sortGroups").disabled = !!model?.restoring; await refresh(); }
+  finally {
+    organizing = false;
+    $("organizeNow").textContent = "Organize now";
+    $("organizeNow").setAttribute("aria-busy", "false");
+    await refresh();
+  }
 }
-$("mergeGroups").addEventListener("click", () => runGroupTool("mergeSameNameGroups"));
-$("sortGroups").addEventListener("click", () => runGroupTool("sortGroups"));
+$("organizeNow").addEventListener("click", organizeNow);
 $("closeSelected").addEventListener("click", async () => {
   if (!await UI.confirm("Close selected duplicates?", `Close ${selected.size} selected tab(s)? Any unsaved content in those tabs may be lost. At least one copy of each URL will remain.`, "Close tabs", true)) return;
   try { await action("closeDuplicates", { selection: [...selected.values()] }); selected.clear(); render(); } catch (err) { UI.status(err.message, true); await refresh(); }
