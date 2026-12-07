@@ -43,7 +43,7 @@ function browser(settings = {}) {
         }
         if (Object.keys(changes).length) chrome.storage.onChanged.emit(changes, area);
       },
-      async remove(key) { delete data[key]; },
+      async remove(keys) { for (const key of [].concat(keys)) delete data[key]; },
       async getBytesInUse(key) { const value = key == null ? data : { [key]: data[key] }; return Buffer.byteLength(JSON.stringify(value)); }
     };
   }
@@ -74,10 +74,17 @@ function browser(settings = {}) {
           const tab = tabs.get(id); if (!tab) throw Error('Tab not found');
           Object.assign(tab, patch); if (patch.active) await setActive(id); chrome.tabs.onUpdated.emit(id, patch, tab); return clone(tab);
         },
-        async group({tabIds,groupId}) {
+        async group({tabIds,groupId,createProperties}) {
           const ids = [].concat(tabIds); const first = tabs.get(ids[0]); if (!first) throw Error('Tab not found');
-          if (groupId == null) { groupId = nextGroup++; groups.set(groupId,{id:groupId,windowId:first.windowId,title:'',color:'grey',collapsed:false}); }
-          const group = groups.get(groupId); if (!group) throw Error('Group not found');
+          // Chrome creates groups in the current window unless explicitly told
+          // otherwise, and moves supplied tabs into that window before grouping.
+          if (groupId != null && createProperties) throw Error('Cannot specify groupId and createProperties');
+          if (groupId != null && !groups.has(groupId)) throw Error('Group not found');
+          const windowId = groupId == null ? createProperties?.windowId ?? (await chrome.windows.getLastFocused()).id : groups.get(groupId).windowId;
+          if (!windows.has(windowId)) throw Error('Window not found');
+          for (const id of ids) if (tabs.get(id)?.windowId !== windowId) await chrome.tabs.move(id,{windowId,index:-1});
+          if (groupId == null) { groupId = nextGroup++; groups.set(groupId,{id:groupId,windowId,title:'',color:'grey',collapsed:false}); }
+          const group = groups.get(groupId);
           for (const id of ids) { const t = tabs.get(id); if (!t || t.pinned || t.windowId !== group.windowId) throw Error('Invalid group tab'); t.groupId = groupId; chrome.tabs.onUpdated.emit(id,{groupId},t); }
           pruneGroups(); return groupId;
         },
@@ -142,13 +149,14 @@ function browser(settings = {}) {
     tabs,groups,windows,local,session,settings:sync,errors,alarms,
     get chrome(){return chrome;},get worker(){return worker;},get now(){return now;},storage:local,
     at(minutes){now=START+minutes*60000;},drain,
-    async restartWorker(){await drain();start();await drain();},
+    async restartWorker(onStart){await drain();start();if(onStart)await onStart();await drain();},
     async restartBrowser(){await drain();for(const key of Object.keys(session))delete session[key];start();await drain();},
     async request(action,args={}){const result=await worker.exclusive(()=>worker.handleMessage({action,...args}));await drain();return clone(result);},
     async activate(id){await setActive(id);await drain();},
     async expand(id){await chrome.tabGroups.update(id,{collapsed:false});await drain();},
     scan:()=>worker.autoCollapseIdleGroups(),touch:id=>worker.touchGroup(id),
-    async group(id){await worker.exclusive(()=>worker.organizeTab(id));await drain();},
+    async group(id){await worker.exclusive(()=>worker.reconcileWindows(new Set([tabs.get(id).windowId])));await drain();},
+    async organize(){await worker.exclusive(()=>worker.reconcileWindows());await drain();},
     isCollapsed:id=>groups.get(id).collapsed
   };
 }

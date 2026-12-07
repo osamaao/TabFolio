@@ -23,6 +23,7 @@ var UI = {
   },
   status(message, error = false) {
     const el = document.getElementById("status");
+    delete el.dataset.noticeId;
     el.textContent = message;
     el.hidden = !message;
     el.className = "status" + (error ? " error" : "");

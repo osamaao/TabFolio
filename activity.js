@@ -8,9 +8,9 @@ function touchGroup(groupId) {
   return updateGroupActivity({ touchedGroupId: groupId });
 }
 
-// Called once per alarm tick.  Collapses every expanded group whose idle time
-// exceeds the configured threshold, except the group containing the active tab
-// in each window.
+// Called once per alarm tick. Collapses every expanded group whose idle time
+// exceeds the configured delay, except the group containing the active tab in
+// each window and Keep expanded groups. Nothing collapses while paused or restoring.
 function autoCollapseIdleGroups() {
   return updateGroupActivity({ collapseIdle: true });
 }
@@ -49,7 +49,7 @@ function updateGroupActivity({ touchedGroupId, activatedTabId, collapseIdle = fa
     if (settings?.autoCollapse) {
       const delayMs = Math.max(1, settings.autoCollapseDelay || TF.defaults.autoCollapseDelay) * 60 * 1000;
       for (const group of groups) {
-        if (group.collapsed || activeGroupIds.has(group.id) || state.groups[group.id]?.keepExpanded || isPaused(state) || restoring) continue;
+        if (group.collapsed || activeGroupIds.has(group.id) || keepsExpanded(state, group) || isPaused(state) || restoring) continue;
         const key = String(group.id);
         if (activity[key] === undefined) {
           activity[key] = now; // First encounter gets a full grace period.

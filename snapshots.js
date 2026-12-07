@@ -15,7 +15,9 @@ function render() {
   $("schedule").textContent = data.settings.snapshotsEnabled ? `Auto-save every ${data.settings.snapshotInterval} min · keeps up to ${data.settings.snapshotMax}` : "Auto-save is off · manual snapshots are available";
   $("storageLabel").textContent = `${(data.bytes / 1024 / 1024).toFixed(2)} / ${(data.budget / 1024 / 1024).toFixed(0)} MB`;
   $("storageMeter").value = data.bytes; $("storageMeter").max = data.budget;
-  $("export").disabled = !data.snapshots.length; $("clear").disabled = !data.snapshots.length;
+  $("export").disabled = !data.snapshots.length; $("clear").disabled = !data.snapshots.length && !data.unreadable;
+  $("unreadable").hidden = !data.unreadable;
+  $("unreadableText").textContent = `${data.unreadable} saved snapshot(s) could not be read and were set aside so the others keep working. Export them unchanged to keep a copy.`;
   const term = $("snapshotSearch").value.trim().toLowerCase();
   const snapshots = data.snapshots.filter(s => [s.name, date(s), ...s.windows.flatMap(w => [...w.groups.map(g => g.title), ...w.tabs.flatMap(t => [t.title, t.url])])].some(text => text.toLowerCase().includes(term)));
   $("snapshots").replaceChildren();
@@ -72,9 +74,9 @@ async function restore(snapshot, selection = null) {
   const details = [...(result.failures || []), ...(result.adjustments || [])];
   if (details.length) { $("failures").replaceChildren(...details.map(message => UI.el("p", "", message))); $("failures").hidden = false; }
 }
-function download(snapshots) {
-  const blob = new Blob([JSON.stringify({ format: "tabfolio", version: 2, exportedAt: new Date().toISOString(), snapshots }, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob); const a = UI.el("a"); a.href = url; a.download = `tabfolio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+function download(snapshots, { format = "tabfolio", name = "tabfolio-backup" } = {}) {
+  const blob = new Blob([JSON.stringify({ format, version: 2, exportedAt: new Date().toISOString(), snapshots }, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob); const a = UI.el("a"); a.href = url; a.download = `${name}-${new Date().toISOString().slice(0, 10)}.json`;
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 $("capture").addEventListener("click", async () => { $("capture").disabled = true; try { await UI.act("captureNow"); await refresh(); } catch (err) { UI.status(err.message, true); } finally { $("capture").disabled = false; } });
@@ -91,6 +93,11 @@ $("importFile").addEventListener("change", async () => {
   finally { $("importFile").value = ""; }
 });
 $("clear").addEventListener("click", async () => { if (await UI.confirm("Delete all snapshots?", "This cannot be undone. Export a backup first if you want to keep these saved layouts.", "Delete all", true)) { try { await UI.act("clearSnapshots"); await refresh(); } catch (err) { UI.status(err.message, true); } } });
+$("exportUnreadable").addEventListener("click", async () => {
+  try { const { snapshots } = await UI.send("getUnreadableSnapshots"); download(snapshots, { format: "tabfolio-unreadable", name: "tabfolio-unreadable" }); }
+  catch (err) { UI.status(err.message, true); }
+});
+$("deleteUnreadable").addEventListener("click", async () => { if (await UI.confirm("Delete unreadable snapshots?", "Export them first if you want a copy. Your other snapshots are kept.", "Delete unreadable", true)) { try { await UI.act("deleteUnreadableSnapshots"); await refresh(); } catch (err) { UI.status(err.message, true); } } });
 $("snapshotSearch").addEventListener("input", render);
-chrome.storage.onChanged.addListener((changes, area) => { if (area === "local" && changes.snapshots || area === "sync") void refresh(); });
+chrome.storage.onChanged.addListener((changes, area) => { if (area === "local" && (changes.snapshots || changes.snapshotQuarantine) || area === "sync") void refresh(); });
 refresh();

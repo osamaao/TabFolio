@@ -2,6 +2,100 @@
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-07
+
+TabFolio 4 is **always organized**: it no longer tracks or protects manual
+arrangements. This is a breaking change from 3.0.0.
+
+### Changed
+
+- While automatic grouping is on and not paused, every normal window is kept as
+  one group per site, named after the site, with groups sorted A–Z. Tabs dragged
+  between groups, hand-made groups, renamed groups and groups dragged out of order
+  are put back immediately; edits Chrome refuses while a tab is being dragged are
+  retried after the drag. Hand-made groups are split into site groups; the site
+  with the most tabs in the group that doesn't already have its own group keeps
+  it (and its color), renamed after the site.
+  Non-web pages and excluded sites are ungrouped. Pinned and private tabs are never
+  touched, and tabs never change windows.
+- When two sites in a window share a short label (**github** for `github.com` and
+  `github.io`, **docs** for `docs.google.com` and `docs.github.com`), both groups
+  use their full domains; the short label returns at the next pass after only one
+  site remains, within about a minute when the other site's tabs were closed.
+- A single idempotent reconciliation replaces the separate per-tab router, bulk
+  organizer, merge and sort engines. It runs when tabs open, navigate, change
+  group, are pinned or move between windows, when groups are renamed or moved,
+  on settings changes, browser startup and extension install/update, plus a
+  once-a-minute check that catches missed events, closed tabs and expired pauses.
+- **Keep expanded** is stored by group name, so it survives browser restarts
+  without URL signature matching, and applies to every group with that name. Upgrading keeps existing Keep expanded choices
+  and removes stored manual-ownership data.
+- Restored snapshots are organized like every other window when automatic
+  grouping is on.
+
+### Added
+
+- **Your groups**: gather several sites into one named group in every window
+  (Settings → Your groups, one `Name: domain, domain` line per group, up to 20
+  groups of 30 domains). Subdomains are included, the first matching group wins,
+  and exclusions take precedence. Groups sync with Chrome preferences, are kept
+  sorted A–Z with site groups, and snap back like any other group. **TabFolio →
+  Add this site to** in the page context menu, shown on web pages, adds the
+  current page's host name to a group, moving it out of other groups and the
+  excluded list; a full group refuses it with a notice.
+- **Organize now** appears in the side panel next to the automation status while
+  automatic grouping is paused or off; the status now also says when automatic
+  grouping is off. It runs the same pass immediately in every
+  normal window without changing saved settings, and reports moved tabs, created
+  and renamed groups, ungrouped tabs, sorted windows and failures; a repeat run
+  reports that everything is already organized and makes no edits.
+
+### Removed
+
+- **Keep my arrangement** / **Manage automatically**, **Undo organization**,
+  **Merge same-name groups** and **Sort Groups** (panel and context menu), the
+  **Sort automatic groups A–Z** setting, per-tab **Move**, group **Rename**, and
+  **Keep this tab ungrouped**. Merging and sorting are now part of every pass.
+- The always-visible **Organize all tabs** command in the panel, context menu and
+  Settings. While automation runs every window is already organized, so it could
+  never change anything; **Organize now** replaces it while paused or off.
+
+### Fixed
+
+- When Chrome refused edits in a second window during a tab drag while a retry
+  was already waiting, only the first window was retried; the second waited for
+  the once-a-minute check. Every window that hits a drag is now retried.
+- A stored background error replaced every action's result in the side panel and
+  could only be cleared by an unrelated success, such as a snapshot save. Errors
+  are now notices shown once per panel with a **Dismiss** button; dismissing
+  removes only that notice, and results of the action you just took stay visible.
+  **Organize now** shows its result directly instead of storing a notice.
+- One tab could stop every snapshot from saving: a tab whose address was longer
+  than 32 KB, more than 5,000 open tabs, or having no open windows made every
+  automatic and manual capture fail with "Invalid tab URL." or a window-count
+  error. Such tabs are now left out, and capture with no windows is skipped.
+- One unreadable saved snapshot, such as a version 2 snapshot that stored an empty
+  tab URL, blocked viewing, capturing, deleting and exporting all snapshots. Saved
+  snapshots are now read one at a time; a bad tab is dropped, and a snapshot that
+  still can't be read is set aside, exportable unchanged from Saved snapshots.
+  Imported files are still validated strictly.
+- Installing or updating TabFolio, or a Chrome update (`chrome_update` /
+  `shared_module_update`), never regroups tabs while automatic grouping is off or
+  paused.
+- Route an edited tab by the URL Chrome last reported, so a stale `pendingUrl`
+  cannot leave it in the previous site's group.
+- Create groups in their tabs' own window during organization and snapshot
+  restoration, even when another window is focused.
+
+### Compatibility and verification
+
+- Extension version is now **4.0.0**; minimum Chrome version remains **116**.
+  Snapshot/export schema version remains **2**, so 3.x backups import unchanged.
+- Release checks: **101 automated tests passed**; `npm run check` passed syntax,
+  manifest, asset, CSP and form-label checks.
+- Live Chrome interaction, including snap-back during real tab drags, remains
+  pending, as recorded in [VALIDATION.md](VALIDATION.md).
+
 ## [3.0.0] - 2026-10-13
 
 Changes since version `2.0` at
@@ -166,5 +260,6 @@ in the previous `main` implementation.
   navigation history, or window geometry. Legacy snapshots cannot recover data
   they never captured. Old warning symbols in page titles may remain until reload.
 
-[Unreleased]: https://github.com/osamaao/TabFolio/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/osamaao/TabFolio/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/osamaao/TabFolio/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/osamaao/TabFolio/releases/tag/v3.0.0

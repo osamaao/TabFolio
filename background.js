@@ -1,10 +1,11 @@
-// TabFolio 3 — classic MV3 worker. No content scripts or page injection.
+// TabFolio 4 — classic MV3 worker. No content scripts or page injection.
 importScripts("core.js", "automation.js", "activity.js", "recovery.js");
 const AUTO_COLLAPSE_ALARM = "tabfolio-auto-collapse";
 const SNAPSHOT_ALARM = "tabfolio-snapshot";
 
 async function setupAlarms() {
-  if (!await chrome.alarms.get(AUTO_COLLAPSE_ALARM)) await chrome.alarms.create(AUTO_COLLAPSE_ALARM, { periodInMinutes: 1 });
+  const collapseAlarm = await chrome.alarms.get(AUTO_COLLAPSE_ALARM);
+  if (collapseAlarm?.periodInMinutes !== 1) await chrome.alarms.create(AUTO_COLLAPSE_ALARM, { periodInMinutes: 1 });
   const settings = await getSettings();
   const existing = await chrome.alarms.get(SNAPSHOT_ALARM);
   if (!settings.snapshotsEnabled) await chrome.alarms.clear(SNAPSHOT_ALARM);
@@ -19,7 +20,8 @@ async function refreshBadge() {
 async function getModel() {
   const [tabs, groups, state, settings, session] = await Promise.all([
     chrome.tabs.query({}), chrome.tabGroups.query({}), loadState(), getSettings(), chrome.storage.session.get(["lastError", "restoreInProgress"])]);
-  return { tabs: tabs.filter(t => !t.incognito), groups: groups.filter(g => tabs.some(t => !t.incognito && t.groupId === g.id)), state, settings, lastError: session.lastError,
+  return { tabs: tabs.filter(t => !t.incognito), groups: groups.filter(g => tabs.some(t => !t.incognito && t.groupId === g.id)), state, settings,
+    lastError: session.lastError?.id && typeof session.lastError.message === "string" ? session.lastError : null,
     duplicates: settings.detectDupes ? TF.duplicates(tabs) : [], restoring: !!session.restoreInProgress };
 }
 async function collapseAllGroups(windowId) {
@@ -27,9 +29,23 @@ async function collapseAllGroups(windowId) {
   const active = new Set((await chrome.tabs.query({ active: true, windowId })).map(t => t.groupId));
   const state = await loadState();
   for (const group of groups) {
-    if (!active.has(group.id) && !state.groups[group.id]?.keepExpanded) await chrome.tabGroups.update(group.id, { collapsed: true });
+    if (!active.has(group.id) && !keepsExpanded(state, group)) await chrome.tabGroups.update(group.id, { collapsed: true });
   }
   return { message: "Collapsed idle groups. Active and Keep expanded groups remain open." };
+}
+// Versions before 4.0 tracked manual ownership. Keep only Keep expanded choices.
+async function migrateLegacyState() {
+  const { groupPreferences } = await chrome.storage.local.get("groupPreferences");
+  if (Array.isArray(groupPreferences)) {
+    const state = await loadState();
+    for (const preference of groupPreferences) {
+      if (preference?.keepExpanded && typeof preference.title === "string" && preference.title.trim()) state.keepExpanded.push(preference.title);
+    }
+    await saveState(state);
+  }
+  await chrome.storage.local.remove(["groupPreferences", "manualTabUrls"]);
+  await chrome.storage.session.remove("automationState");
+  await chrome.storage.sync.remove("sortAlpha");
 }
 async function handleMessage(message) {
   switch (message.action) {
@@ -47,23 +63,13 @@ async function handleMessage(message) {
       state.pauseUntil = message.minutes ? Date.now() + message.minutes * 60000 : 0;
       await saveState(state);
       await updateGroupActivity();
+      if (!message.minutes) void scheduleReconcile();
       return { message: message.minutes ? `Automation paused for ${message.minutes} minutes.` : "Automation resumed." };
     }
-    case "groupPolicy": return setGroupPolicy(message.groupId, message.patch || {});
-    case "undo": return undoOrganization();
-    case "renameGroup": {
-      if (typeof message.title !== "string" || !message.title.trim() || message.title.length > 100) throw Error("Enter a group name of 1–100 characters.");
-      const group = await chrome.tabGroups.get(message.groupId);
-      const state = await loadState();
-      Object.assign(policyFor(state, group), { mode: "manual", matchPending: false, title: message.title.trim() });
-      state.undo = null;
-      await chrome.tabGroups.update(group.id, { title: message.title.trim() });
-      await saveState(state);
-      return { message: "Group renamed and protected." };
-    }
+    case "keepExpanded": return setKeepExpanded(message.groupId, !!message.keepExpanded);
     case "collapseGroup": {
-      const state = await loadState();
-      if (message.collapsed && state.groups[message.groupId]?.keepExpanded) throw Error("Turn off Keep expanded first.");
+      const [state, group] = await Promise.all([loadState(), chrome.tabGroups.get(message.groupId)]);
+      if (message.collapsed && keepsExpanded(state, group)) throw Error("Turn off Keep expanded first.");
       if (message.collapsed && (await chrome.tabs.query({ groupId: message.groupId })).some(t => t.active)) throw Error("Switch to a different group before collapsing this one.");
       await chrome.tabGroups.update(message.groupId, { collapsed: !!message.collapsed });
       return {};
@@ -77,97 +83,64 @@ async function handleMessage(message) {
       await touchGroup(tab.groupId);
       return {};
     }
-    case "moveTab": return moveTab(message.tabId, message.groupId, message.windowId);
-    case "mergeSameNameGroups": return mergeSameNameGroups(message.windowId);
-    case "sortGroups": return sortGroups(message.windowId);
-    case "manageTab": {
-      const state = await loadState(); state.tabOverrides[message.tabId] = "auto"; await saveState(state);
-      await organizeTab(message.tabId); return { message: "Automatic management enabled for this tab." };
-    }
+    case "organizeAllTabs": return organizeAllTabs();
     case "closeDuplicates": return closeDuplicates(message.selection);
-    case "getSnapshots": return { snapshots: await readSnapshots(), settings: await getSettings(),
+    case "getSnapshots": return { snapshots: await readSnapshots(), unreadable: (await readQuarantine()).length, settings: await getSettings(),
       bytes: await chrome.storage.local.getBytesInUse("snapshots"), budget: SNAPSHOT_BUDGET };
+    case "getUnreadableSnapshots": return { snapshots: await readQuarantine() };
+    case "deleteUnreadableSnapshots": await chrome.storage.local.remove("snapshotQuarantine"); return { message: "Unreadable snapshots deleted." };
     case "captureNow": return captureSnapshot();
     case "restoreSnapshot": return restoreSnapshot(message.snapshotId, message.selection);
     case "deleteSnapshot": return deleteSnapshot(message.snapshotId);
-    case "clearSnapshots": await writeSnapshots([]); return { message: "All snapshots deleted." };
+    case "clearSnapshots": await writeSnapshots([]); await chrome.storage.local.remove("snapshotQuarantine"); return { message: "All snapshots deleted." };
     case "importSnapshots": return importSnapshots(message.data);
-    case "dismissError": await chrome.storage.session.remove("lastError"); return {};
+    case "dismissError": {
+      // Dismiss only the notice the user saw, never a newer one.
+      const { lastError } = await chrome.storage.session.get("lastError");
+      if (!message.id || lastError?.id === message.id) await chrome.storage.session.remove("lastError");
+      return {};
+    }
     default: throw Error("Unknown TabFolio action.");
   }
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   // Accept only our extension pages, not other extensions or website scripts.
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(""))) return;
-  if (["pause", "groupPolicy", "moveTab", "mergeSameNameGroups", "sortGroups", "renameGroup", "undo", "restoreSnapshot", "focusTab", "collapseGroup"].includes(message.action)) {
-    interactionRevision++;
-    _groupActivityRevision++;
-  }
+  // Explicit interactions cancel stale idle-collapse decisions.
+  if (["pause", "keepExpanded", "collapseGroup", "focusTab", "organizeAllTabs", "restoreSnapshot"].includes(message.action)) _groupActivityRevision++;
   exclusive(() => handleMessage(message)).then(result => respond({ success: true, ...result }))
     .catch(err => respond({ success: false, error: err.message }));
   return true;
 });
 
+// Any change that can affect where a tab belongs, or the order of groups,
+// reconciles its window. TabFolio's own edits produce events too; the follow-up
+// pass finds nothing to change.
+const affectsLayout = change => typeof change.url === "string" || change.status === "complete" ||
+  change.groupId !== undefined || change.pinned !== undefined;
 chrome.tabs.onActivated.addListener(({ tabId }) => updateGroupActivity({ activatedTabId: tabId }));
-chrome.tabs.onCreated.addListener(tab => {
-  if (restoring) return;
-  return eventTask(async () => { await organizeTab(tab.id); await refreshBadge(); });
-});
+chrome.tabs.onCreated.addListener(tab => scheduleReconcile([tab.windowId]));
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (typeof change.url === "string") reportedUrls.set(tabId, change.url);
   if (tab.active && change.groupId !== undefined) void updateGroupActivity({ touchedGroupId: tab.groupId });
-  const manualMembership = change.groupId !== undefined && !consumeMembership(tabId, change.groupId) && !restoring;
-  if (manualMembership) interactionRevision++;
-  if (restoring) return;
-  return eventTask(async () => {
-    if (manualMembership) {
-      const state = await loadState();
-      state.tabOverrides[tabId] = "manual";
-      if (change.groupId >= 0) {
-        const group = await chrome.tabGroups.get(change.groupId).catch(() => null);
-        if (group) Object.assign(policyFor(state, group), { mode: "manual", matchPending: false });
-      }
-      state.undo = null;
-      await saveState(state);
-    }
-    if (change.url) { await organizeTab(tabId); await saveState(await loadState()); }
-    if (change.url || change.status === "complete") await refreshBadge();
-  });
+  if (affectsLayout(change)) return scheduleReconcile([tab.windowId]);
 });
+chrome.tabs.onAttached?.addListener((tabId, { newWindowId }) => scheduleReconcile([newWindowId]));
 chrome.tabs.onRemoved.addListener(tabId => {
-  expectedMembership.delete(tabId);
-  return eventTask(async () => { await saveState(await loadState()); await refreshBadge(); });
+  reportedUrls.delete(tabId);
+  return eventTask(refreshBadge);
 });
 chrome.tabGroups.onUpdated.addListener(group => {
   if (!group.collapsed) void touchGroup(group.id);
-  if (restoring) return;
-  return eventTask(async () => {
-    const state = await loadState();
-    const policy = policyFor(state, group);
-    if (policy.title !== group.title || policy.color !== group.color) {
-      Object.assign(policy, { mode: "manual", matchPending: false, title: group.title, color: group.color });
-      state.undo = null;
-    }
-    await saveState(state);
-  });
+  return scheduleReconcile([group.windowId]);
 });
-chrome.tabGroups.onMoved.addListener(group => {
-  const expected = expectedMoves.get(group.id) > Date.now();
-  expectedMoves.delete(group.id);
-  if (expected || restoring) return;
-  interactionRevision++;
-  return eventTask(async () => {
-    const state = await loadState();
-    state.manualOrder[group.windowId] = true;
-    state.undo = null;
-    await saveState(state);
-  });
-});
-chrome.tabGroups.onRemoved.addListener(group => {
-  expectedMoves.delete(group.id);
-  return eventTask(async () => saveState(await loadState()));
-});
+chrome.tabGroups.onMoved.addListener(group => scheduleReconcile([group.windowId]));
 chrome.alarms.onAlarm.addListener(alarm => eventTask(async () => {
-  if (alarm.name === AUTO_COLLAPSE_ALARM) { await autoCollapseIdleGroups(); await refreshBadge(); }
+  if (alarm.name === AUTO_COLLAPSE_ALARM) {
+    await autoCollapseIdleGroups();
+    // Backstop for missed events, expired pauses and drags that outlasted retries.
+    void scheduleReconcile();
+  }
   if (alarm.name === SNAPSHOT_ALARM) await captureSnapshot({ automatic: true });
 }));
 chrome.commands.onCommand.addListener((command, tab) => {
@@ -177,71 +150,94 @@ chrome.commands.onCommand.addListener((command, tab) => {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!tab) return;
   if (info.menuItemId === "atg-panel") return chrome.sidePanel.open({ windowId: tab.windowId });
-  if (info.menuItemId === "atg-merge-groups") {
-    interactionRevision++;
-    _groupActivityRevision++;
-  }
+  if (info.menuItemId === "atg-rules-setup") return chrome.runtime.openOptionsPage();
   return eventTask(async () => {
-    if (info.menuItemId === "atg-merge-groups") {
-      const result = await mergeSameNameGroups(tab.windowId);
-      await chrome.storage.session.set({ lastError: result.partial ? result.message : null });
-      return result;
-    }
-    if (info.menuItemId === "atg-ungroup") return moveTab(tab.id, -1);
     if (info.menuItemId === "atg-collapse-all") return collapseAllGroups(tab.windowId);
+    const host = TF.parseDomain(tab.url ?? "");
+    if (!TF.httpUrl(tab.url) || !host) return;
+    // Saving a setting reconciles every window, which regroups the site.
+    const settings = await getSettings();
     if (info.menuItemId === "atg-exclude") {
-      const host = TF.httpUrl(tab.url)?.hostname;
-      if (!host) return;
-      const settings = await getSettings();
       await chrome.storage.sync.set({ excludedDomains: [...new Set([...settings.excludedDomains, host])] });
-      if (tab.groupId >= 0 && !tab.pinned) await moveTab(tab.id, -1);
+    }
+    if (typeof info.menuItemId === "string" && info.menuItemId.startsWith(RULE_MENU_PREFIX)) {
+      const name = info.menuItemId.slice(RULE_MENU_PREFIX.length);
+      if (!settings.groupRules.some(rule => rule.name === name)) return;
+      const patch = addSiteToRule(settings, host, name);
+      // Never save more than the limits; normalization would silently drop the site.
+      const saved = TF.settings({ ...settings, ...patch }).groupRules.find(rule => rule.name === name);
+      if (!saved?.domains.includes(host)) throw Error(`"${name}" is full. Remove a site from it in Settings first.`);
+      await chrome.storage.sync.set(patch);
     }
   });
 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "sync") return eventTask(async () => { await setupAlarms(); await refreshBadge(); });
+  if (area !== "sync") return;
+  void scheduleReconcile();
+  return eventTask(async () => {
+    await setupAlarms();
+    await refreshBadge();
+    if (changes.groupRules) await setupContextMenus();
+  });
 });
-chrome.runtime.onInstalled.addListener(details => eventTask(async () => {
+const RULE_MENU_PREFIX = "atg-rule:";
+// Moves a site into one group rule: a domain belongs to one rule only, and a
+// site the user explicitly groups is no longer excluded.
+function addSiteToRule(settings, host, name) {
+  const groupRules = settings.groupRules.map(rule => ({ ...rule, domains: rule.domains.filter(d => d !== host) }))
+    .map(rule => rule.name === name ? { ...rule, domains: [...rule.domains, host] } : rule).filter(rule => rule.domains.length);
+  return { groupRules, excludedDomains: settings.excludedDomains.filter(d => d !== host) };
+}
+// Context menus persist across restarts and are rebuilt on install and when
+// group rules change. Always run inside eventTask so rebuilds never interleave.
+async function setupContextMenus() {
   // These APIs only gained Promise support in Chrome 123. Use callbacks to
   // preserve ordering on our Chrome 116 baseline and avoid duplicate menu IDs.
-  const menuCallback = (resolve, reject) => () => {
+  const call = (fn, ...args) => new Promise((resolve, reject) => fn(...args, () => {
     const error = chrome.runtime.lastError;
     if (error) reject(Error(error.message)); else resolve();
-  };
-  await new Promise((resolve, reject) => chrome.contextMenus.removeAll(menuCallback(resolve, reject)));
-  await new Promise((resolve, reject) => chrome.contextMenus.create({ id: "atg-root", title: "TabFolio", contexts: ["page"] }, menuCallback(resolve, reject)));
-  for (const [id, title] of [["atg-panel", "Open tab panel"], ["atg-exclude", "Exclude this domain"],
-    ["atg-ungroup", "Keep this tab ungrouped"], ["atg-collapse-all", "Collapse idle groups"], ["atg-merge-groups", "Merge identical groups"]]) {
-    await new Promise((resolve, reject) => chrome.contextMenus.create({ id, title, parentId: "atg-root", contexts: ["page"] }, menuCallback(resolve, reject)));
+  }));
+  const create = properties => call(chrome.contextMenus.create.bind(chrome.contextMenus), { contexts: ["page"], ...properties });
+  await call(chrome.contextMenus.removeAll.bind(chrome.contextMenus));
+  await create({ id: "atg-root", title: "TabFolio" });
+  const web = ["http://*/*", "https://*/*"];
+  for (const [id, title, documentUrlPatterns] of [["atg-panel", "Open tab panel"], ["atg-add-to", "Add this site to", web],
+    ["atg-exclude", "Exclude this domain", web], ["atg-collapse-all", "Collapse idle groups"]]) {
+    await create({ id, title, parentId: "atg-root", ...(documentUrlPatterns && { documentUrlPatterns }) });
   }
+  const { groupRules } = await getSettings();
+  for (const rule of groupRules) await create({ id: RULE_MENU_PREFIX + rule.name, title: rule.name, parentId: "atg-add-to" });
+  await create({ id: "atg-rules-setup", title: groupRules.length ? "Edit groups in Settings…" : "Create a group in Settings…", parentId: "atg-add-to" });
+}
+chrome.runtime.onInstalled.addListener(details => eventTask(async () => {
+  await setupContextMenus();
+  await migrateLegacyState();
   await setupAlarms();
-  await loadState();
   await updateGroupActivity();
-  for (const tab of await chrome.tabs.query({})) await organizeTab(tab.id);
+  // Install, extension update and Chrome update follow the saved settings:
+  // nothing moves while automatic grouping is off or paused.
+  await reconcileWindows();
+  await refreshBadge();
   if (details.reason === "install") await captureSnapshot({ automatic: true });
 }));
 chrome.runtime.onStartup.addListener(() => eventTask(async () => {
   await setupAlarms();
-  await loadState();
   // Group IDs are only meaningful within a browser session. A reused ID must
   // not inherit another group's expired timer from the previous session.
   await chrome.storage.local.set({ groupActivity: {}, groupActiveIds: [] });
   await updateGroupActivity();
+  await reconcileWindows();
 }));
-// Reconcile persistent alarms on every worker start; Chrome can clear them across
-// browser restarts. API calls do not keep an otherwise idle worker alive.
+// Runs on every worker start. Chrome can clear alarms across browser restarts,
+// and events may have been missed while the worker was stopped.
 eventTask(async () => {
-  const { restoreInProgress, restoreWindowIds = [] } = await chrome.storage.session.get(["restoreInProgress", "restoreWindowIds"]);
+  const { restoreInProgress } = await chrome.storage.session.get("restoreInProgress");
   if (restoreInProgress) {
-    const state = await loadState();
-    for (const tab of await chrome.tabs.query({})) if (restoreWindowIds.includes(tab.windowId)) state.tabOverrides[tab.id] = "manual";
-    for (const group of await chrome.tabGroups.query({})) if (restoreWindowIds.includes(group.windowId)) policyFor(state, group).mode = "manual";
-    for (const id of restoreWindowIds) state.manualOrder[id] = true;
-    await saveState(state);
-    await chrome.storage.session.set({ restoreInProgress: false, restoreWindowIds: [], lastError: "The previous restore was interrupted. Opened tabs were kept; inspect the new windows before retrying." });
+    await chrome.storage.session.set({ restoreInProgress: false, restoreWindowIds: [] });
+    await reportError("The previous restore was interrupted. Opened tabs were kept; inspect the new windows before retrying.");
   }
-  await loadState();
   await setupAlarms();
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  await reconcileWindows();
   await refreshBadge();
 });

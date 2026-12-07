@@ -86,13 +86,16 @@ test("rapid tab switches still count a brief visit to a group", async () => {
   assert.equal(b.isCollapsed(20), true);
 });
 
-test("moving the active tab to another group starts the old group's timer", async () => {
+test("navigating the active tab to another site starts the old group's timer", async () => {
   const b = browser({ autoCollapseDelay: 10 });
+  const sibling = await b.chrome.tabs.create({ url: "https://one.com/sibling", active: false });
+  await b.drain();
+  assert.equal(b.tabs.get(sibling.id).groupId, 10);
   await b.activate(1);
   b.at(20);
-  b.tabs.get(1).groupId = 20;
-  b.chrome.tabs.onUpdated.emit(1, { groupId: 20 }, structuredClone(b.tabs.get(1)));
+  await b.chrome.tabs.update(1, { url: "https://two.com/next" });
   await b.drain();
+  assert.equal(b.tabs.get(1).groupId, 20);
   b.at(29.99);
   await b.scan();
   assert.equal(b.isCollapsed(10), false);
@@ -134,13 +137,10 @@ test("manual expansion resets the full idle delay", async () => {
 
 test("adding a tab to an existing group expands it and resets the delay", async () => {
   const b = browser();
-  b.groups.get(20).title = "example";
   await b.drain();
-  await b.request("groupPolicy", { groupId: 20, patch: { mode: "auto" } });
-  b.session.automationState.groups[20].routeKey = "example.com";
   b.groups.get(20).collapsed = true;
   b.storage.groupActivity = { 20: START };
-  b.tabs.get(3).url = "https://example.com";
+  b.tabs.get(3).url = "https://two.com/more";
   b.at(20);
   await b.group(3);
   assert.equal(b.tabs.get(3).groupId, 20);
